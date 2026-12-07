@@ -61,8 +61,6 @@ def run_comprehensive_dependency_check():
         from matplotlib.lines import Line2D
         
         # Tkinter libraries
-        import tkinter as tk
-        from tkinter import ttk, filedialog, messagebox, scrolledtext
         from tkinter import font as tkfont
         
         # Image processing
@@ -105,7 +103,6 @@ def run_comprehensive_dependency_check():
         print(f"\n Missing dependency: {e}")
         try:
             # Import only what's needed for the error dialog
-            import tkinter as tk
             from tkinter import messagebox
             
             root = tk.Tk()
@@ -621,6 +618,42 @@ colorblind_friendly_palettes = {
         'colorblind3': ['#4477AA', '#EE6677', '#228833', '#CCBB44', '#66CCEE', '#AA3377', '#BBBBBB', '#000000'],
     }
 
+
+
+def get_palette_colors(*args):
+    """Resolve a palette name/callable into a list of n RGBA colors.
+    
+    Supports two calling conventions:
+    - get_palette_colors(palette, n) - explicit palette and count
+    - get_palette_colors(n) - uses default palette 'tab10'
+    """
+    if len(args) == 1:
+        palette = 'tab10'
+        n = args[0]
+    elif len(args) == 2:
+        # Detect order: if first is a number, swap
+        if isinstance(args[0], (int, np.integer)):
+            n, palette = args
+        else:
+            palette, n = args
+    else:
+        palette = 'tab10'
+        n = 0
+    
+    if n <= 0:
+        return []
+    try:
+        entry = colorblind_friendly_palettes.get(palette) if isinstance(colorblind_friendly_palettes, dict) else None
+        if isinstance(entry, list):
+            return [entry[i % len(entry)] for i in range(n)]
+        if entry is not None:                       # callable colormap in the dict
+            return list(entry(np.linspace(0, 1, n)))
+        if isinstance(palette, str) and palette in plt.colormaps():
+            return list(plt.get_cmap(palette)(np.linspace(0, 1, n)))
+    except Exception:
+        pass
+    return list(plt.cm.tab10(np.linspace(0, 1, n)))
+    
 # ============================================
 # COEFFICIENT TABLES
 # ============================================
@@ -943,22 +976,7 @@ def make_channel_plot(df, yvar, title, ylab, palette='tab10', highlight_darkness
     num_channels = len(channels)
     
     # Get colors based on palette
-    colors = []
-    try:
-        if palette in colorblind_friendly_palettes:
-            if isinstance(colorblind_friendly_palettes[palette], list):
-                color_list = colorblind_friendly_palettes[palette]
-                colors = [color_list[i % len(color_list)] for i in range(num_channels)]
-            else:
-                cmap = colorblind_friendly_palettes[palette]
-                colors = cmap(np.linspace(0, 1, num_channels))
-        elif palette in plt.colormaps():
-            cmap = plt.get_cmap(palette)
-            colors = cmap(np.linspace(0, 1, num_channels))
-        else:
-            colors = plt.cm.tab10(np.linspace(0, 1, num_channels))
-    except Exception as e:
-        colors = plt.cm.tab10(np.linspace(0, 1, num_channels))
+    colors = get_palette_colors(palette, num_channels) 
     
     # Ensure we have enough colors
     if len(colors) < num_channels:
@@ -1082,22 +1100,7 @@ def make_dual_channel_plot(df, col_a, col_b, title=None, ylab=None,
     num_channels = len(channels)
     
     # Get colors based on palette
-    colors = []
-    try:
-        if palette in colorblind_friendly_palettes:
-            if isinstance(colorblind_friendly_palettes[palette], list):
-                color_list = colorblind_friendly_palettes[palette]
-                colors = [color_list[i % len(color_list)] for i in range(num_channels)]
-            else:
-                cmap = colorblind_friendly_palettes[palette]
-                colors = cmap(np.linspace(0, 1, num_channels))
-        elif palette in plt.colormaps():
-            cmap = plt.get_cmap(palette)
-            colors = cmap(np.linspace(0, 1, num_channels))
-        else:
-            colors = plt.cm.tab10(np.linspace(0, 1, num_channels))
-    except Exception as e:
-        colors = plt.cm.tab10(np.linspace(0, 1, num_channels))
+    colors = get_palette_colors(palette, num_channels)
     
     # Ensure we have enough colors
     if len(colors) < num_channels:
@@ -1210,63 +1213,6 @@ def make_dual_channel_plot(df, col_a, col_b, title=None, ylab=None,
     
     return fig
 
-def create_WUEi_boxplot(df, palette='tab10'):
-    # Close any existing figure to prevent accumulation
-    plt.close('all')
-    
-    if df is None or len(df) == 0 or 'WUEi' not in df.columns:
-        fig, ax = plt.subplots(figsize=(12, 6))
-        ax.text(0.5, 0.5, 'No data available', ha='center', va='center', fontsize=12)
-        ax.set_axis_off()
-        return fig
-    
-    fig, ax = plt.subplots(figsize=(12, 6))
-    # Prepare data for boxplot
-    channels = df['Channel'].unique()
-    wuei_data = []
-    channel_labels = []
-    
-    for channel in channels:
-        channel_data = df[df['Channel'] == channel]
-        wuei_values = channel_data['WUEi'].dropna()
-        if len(wuei_values) > 0:
-            wuei_data.append(wuei_values)
-            channel_labels.append(str(channel))
-    
-    if not wuei_data:
-        ax.text(0.5, 0.5, 'No WUEi data available', ha='center', va='center', fontsize=12)
-        return fig
-    
-    # Create boxplot - NO TIME AXIS FOR BOXPLOTS (distribution by channel)
-    positions = range(1, len(wuei_data) + 1)
-    box_plot = ax.boxplot(wuei_data, positions=positions, patch_artist=True)
-    
-    # Apply colors
-    colors = []
-    if palette in plt.colormaps():
-        cmap = plt.get_cmap(palette)
-        colors = cmap(np.linspace(0, 1, len(wuei_data)))
-    else:
-        colors = plt.cm.tab10(np.linspace(0, 1, len(wuei_data)))
-    
-    for patch, color in zip(box_plot['boxes'], colors):
-        patch.set_facecolor(color)
-        patch.set_alpha(0.6)
-    
-    # Add individual data points
-    for i, data in enumerate(wuei_data):
-        x = np.random.normal(i + 1, 0.04, size=len(data))
-        ax.scatter(x, data, alpha=0.6, color=colors[i], s=20)
-    
-    ax.set_title('WUEi Distribution by Channel', fontsize=14, fontweight='bold')
-    ax.set_xlabel('Channel', fontsize=12)  # NOT Time - this is distribution plot
-    ax.set_ylabel('WUEi (µmol CO₂ / mol H₂O)', fontsize=12)
-    ax.set_xticks(positions)
-    ax.set_xticklabels(channel_labels, rotation=45, ha='right')
-    ax.grid(True, alpha=0.3, linestyle='--')
-    
-    return fig
-
 def create_WUEi_comparison_plot(df, palette='tab10'):
     """Create layered violin plot (background) and boxplot (foreground) for WUEi"""
     # Close any existing figure to prevent accumulation
@@ -1297,12 +1243,7 @@ def create_WUEi_comparison_plot(df, palette='tab10'):
         return fig
     
     # Get colors
-    colors = []
-    if palette in plt.colormaps():
-        cmap = plt.get_cmap(palette)
-        colors = cmap(np.linspace(0, 1, len(wuei_data)))
-    else:
-        colors = plt.cm.tab10(np.linspace(0, 1, len(wuei_data)))
+    colors = get_palette_colors(palette, len(wuei_data))
     
     positions = range(1, len(wuei_data) + 1)
     
@@ -1440,22 +1381,7 @@ def make_light_dark_plot(df, yvar, title, ylab, palette='tab10', darkness_period
     num_channels = len(channels)
 
     # Get colors based on palette
-    colors = []
-    try:
-        if palette in colorblind_friendly_palettes:
-            if isinstance(colorblind_friendly_palettes[palette], list):
-                color_list = colorblind_friendly_palettes[palette]
-                colors = [color_list[i % len(color_list)] for i in range(num_channels)]
-            else:
-                cmap = colorblind_friendly_palettes[palette]
-                colors = cmap(np.linspace(0, 1, num_channels))
-        elif palette in plt.colormaps():
-            cmap = plt.get_cmap(palette)
-            colors = cmap(np.linspace(0, 1, num_channels))
-        else:
-            colors = plt.cm.tab10(np.linspace(0, 1, num_channels))
-    except Exception as e:
-        colors = plt.cm.tab10(np.linspace(0, 1, num_channels))
+    colors = get_palette_colors(palette, num_channels)
     
     # Ensure we have enough colors
     if len(colors) < num_channels:
@@ -3133,7 +3059,6 @@ class ANOVAAnalyzer:
 
         Model: Value ~ Channel * Phase + Error(Channel/Phase)
         """
-        import numpy as np
     
         if df is None or len(df) == 0:
             return {'error': 'No data provided'}
@@ -3751,8 +3676,6 @@ class ANOVAAnalyzer:
     
     def generate_anova_diagnostic_plots(self, results, df, metric, palette='tab10'):
         """Generate diagnostic plots for ANOVA analysis."""
-        import matplotlib.pyplot as plt
-        import numpy as np
         import scipy.stats as stats
 
         # ============ CHECK FOR VALID RESULTS ============
@@ -3810,6 +3733,9 @@ class ANOVAAnalyzer:
             analysis_df['value'] = analysis_df[metric]
             value_col = 'value'
 
+        n_groups = len(groups)
+        group_colors = get_palette_colors(palette, n_groups)
+
         # ============ GET RESIDUALS ============
         residuals = None
         fitted = None
@@ -3838,27 +3764,9 @@ class ANOVAAnalyzer:
                 residuals = None
                 fitted = None
 
-        # ============ GET COLORS ============
-        def get_palette_colors(n_colors):
-            try:
-                if palette in colorblind_friendly_palettes:
-                    if isinstance(colorblind_friendly_palettes[palette], list):
-                        color_list = colorblind_friendly_palettes[palette]
-                        colors = [color_list[i % len(color_list)] for i in range(n_colors)]
-                    else:
-                        cmap = colorblind_friendly_palettes[palette]
-                        colors = cmap(np.linspace(0, 1, n_colors))
-                elif palette in plt.colormaps():
-                    cmap = plt.get_cmap(palette)
-                    colors = cmap(np.linspace(0, 1, n_colors))
-                else:
-                    colors = plt.cm.tab10(np.linspace(0, 1, n_colors))
-                return colors
-            except Exception as e:
-                return plt.cm.tab10(np.linspace(0, 1, n_colors))
 
         n_groups = len(groups)
-        group_colors = get_palette_colors(n_groups)
+        group_colors = get_palette_colors(palette, n_groups)
 
         # ============ CREATE FIGURE ============
         fig, axes = plt.subplots(3, 3, figsize=(18, 15))
@@ -3988,7 +3896,7 @@ class ANOVAAnalyzer:
                 else:
                     bp = ax5.boxplot(resid_by_group, labels=group_labels, patch_artist=True)
             
-                box_colors = get_palette_colors(len(group_labels))
+                box_colors = get_palette_colors(palette, len(group_labels))
                 for i, box in enumerate(bp['boxes']):
                     box.set_facecolor(box_colors[i % len(box_colors)])
                     box.set_alpha(0.7)
@@ -4220,7 +4128,7 @@ class ANOVAAnalyzer:
                 sems = [group_stds[g] / np.sqrt(group_counts[g]) for g in sorted_groups]
         
             if means:
-                bar_colors = get_palette_colors(len(sorted_groups))
+                bar_colors = get_palette_colors(palette, len(sorted_groups))
             
                 x_pos = np.arange(len(sorted_groups))
                 bars = ax9.bar(x_pos, means, yerr=sems, capsize=5, 
@@ -5462,7 +5370,6 @@ class LLMAnalyzer:
         from statsmodels.formula.api import ols
         from statsmodels.tools.sm_exceptions import ConvergenceWarning
         import scipy.stats as stats
-        import numpy as np
     
         # Track which models are valid for comparison
         valid_models_for_comparison = []
@@ -6916,9 +6823,8 @@ class ANCOVAAnalyzer:
     
     def generate_ancova_diagnostic_plots(self, results, df, metric, palette='tab10'):
         """Generate diagnostic plots for ANCOVA analysis."""
-        import matplotlib.pyplot as plt
-        import numpy as np
         import scipy.stats as stats
+        
 
         # ============ CHECK FOR VALID RESULTS ============
         if 'error' in results:
@@ -6988,25 +6894,6 @@ class ANCOVAAnalyzer:
         resid = model.resid
         fitted = model.fittedvalues
 
-        # ============ HELPER FUNCTION FOR COLORS ============
-        def get_palette_colors(n_colors):
-            try:
-                if palette in colorblind_friendly_palettes:
-                    if isinstance(colorblind_friendly_palettes[palette], list):
-                        color_list = colorblind_friendly_palettes[palette]
-                        colors = [color_list[i % len(color_list)] for i in range(n_colors)]
-                    else:
-                        cmap = colorblind_friendly_palettes[palette]
-                        colors = cmap(np.linspace(0, 1, n_colors))
-                elif palette in plt.colormaps():
-                    cmap = plt.get_cmap(palette)
-                    colors = cmap(np.linspace(0, 1, n_colors))
-                else:
-                    colors = plt.cm.tab10(np.linspace(0, 1, n_colors))
-                return colors
-            except Exception as e:
-                return plt.cm.tab10(np.linspace(0, 1, n_colors))
-
         # ============ CREATE FIGURE ============
         fig, axes = plt.subplots(3, 2, figsize=(16, 18))
         response_display = results.get('response_info', {}).get('display_name', 
@@ -7019,7 +6906,7 @@ class ANCOVAAnalyzer:
 
         # 1. Residuals vs Fitted
         ax1 = axes[0, 0]
-        ax1.scatter(fitted, resid, alpha=0.6, s=30, color=get_palette_colors(1)[0])
+        ax1.scatter(fitted, resid, alpha=0.6, s=30, color=get_palette_colors(palette, 1)[0])
         ax1.axhline(0, color='red', linestyle='--', linewidth=2)
         ax1.set_xlabel('Fitted Values')
         ax1.set_ylabel('Residuals')
@@ -7058,7 +6945,7 @@ class ANCOVAAnalyzer:
         # 3. Scale-Location Plot
         ax3 = axes[1, 0]
         sqrt_abs_resid = np.sqrt(np.abs(resid))
-        ax3.scatter(fitted, sqrt_abs_resid, alpha=0.6, s=30, color=get_palette_colors(1)[0])
+        ax3.scatter(fitted, sqrt_abs_resid, alpha=0.6, s=30, color=get_palette_colors(palette, 1)[0])
         ax3.axhline(y=np.mean(sqrt_abs_resid), color='red', linestyle='--', linewidth=2)
         ax3.set_xlabel('Fitted Values')
         ax3.set_ylabel('√|Residuals|')
@@ -7118,7 +7005,7 @@ class ANCOVAAnalyzer:
                 except TypeError:
                     bp = ax4.boxplot(resid_by_group, labels=group_labels, patch_artist=True)
             
-                box_colors = get_palette_colors(len(group_labels))
+                box_colors = get_palette_colors(palette, len(group_labels))
                 for i, box in enumerate(bp['boxes']):
                     box.set_facecolor(box_colors[i % len(box_colors)])
                     box.set_alpha(0.7)
@@ -7334,7 +7221,7 @@ class ANCOVAAnalyzer:
             ax6.set_title('Effect Sizes (Not Available)')
 
         plt.tight_layout()
-        plt.subplots_adjust(top=0.95, wspace=0.3, hspace=0.4)
+        plt.subplots_adjust(top=0.9, wspace=0.3, hspace=0.4)
 
         return fig
     
@@ -7652,9 +7539,7 @@ class ANCOVAAnalyzer:
         Calculate adjusted (least squares) means for each group
         at the grand mean of the covariate with standard errors
         """
-        try:
-            import numpy as np
-            
+        try:           
             # Get the grand mean of the covariate
             grand_mean_covariate = analysis_df['covariate'].mean()
             
@@ -8415,21 +8300,15 @@ class GasExchangeApp:
     def initialize_ui_states(self):
         """Initialize UI elements to default states"""
         # Hide processing frames until data is loaded
-        if hasattr(self, 'processing_frame'):
-            self.processing_frame.grid_remove()
-        if hasattr(self, 'time_range_frame'):
-            self.time_range_frame.grid_remove()
-        if hasattr(self, 'color_frame'):
-            self.color_frame.grid_remove()
-        if hasattr(self, 'coef_frame'):
-            self.coef_frame.grid_remove()
-        if hasattr(self, 'color_coef_frame'):
-            self.color_coef_frame.grid_remove()
+        self.processing_frame.grid_remove()
+        self.time_range_frame.grid_remove()
+        self.color_frame.grid_remove()
+        self.coef_frame.grid_remove()
+        self.color_coef_frame.grid_remove()
     
         # Initialize time range text
-        if hasattr(self, 'time_range_text'):
-            self.time_range_text.delete(1.0, tk.END)
-            self.time_range_text.insert(1.0, "Processing...\n\n")
+        self.time_range_text.delete(1.0, tk.END)
+        self.time_range_text.insert(1.0, "Processing...\n\n")
         
     def setup_ui(self):
         # Create main container
@@ -8464,7 +8343,7 @@ class GasExchangeApp:
         slider_var.set(new_val)
         
         # Enable Apply Changes button instead of auto-updating
-        if hasattr(self, 'apply_changes_btn'):
+        if self.apply_changes_btn is not None:
             self.apply_changes_btn.config(state='normal')
             self.slider_info_label.config(text="Changes pending - click 'Apply Changes'", 
                                          foreground="orange")
@@ -8724,11 +8603,11 @@ class GasExchangeApp:
         self.batch_selected_channels = list(self.batch_channel_vars.keys())
     
         # Refresh metric category plots
-        if hasattr(self, 'batch_stats') and self.batch_stats:
+        if self.batch_stats:
             self.update_batch_metric_category_plots(self.batch_stats)
     
         # Refresh darkness plots
-        if hasattr(self, 'batch_stats') and self.batch_stats:
+        if self.batch_stats:
             if hasattr(self, 'batch_combined_df'):
                 self.update_batch_darkness_plots(self.batch_stats, self.batch_combined_df)
             else:
@@ -8753,11 +8632,11 @@ class GasExchangeApp:
         print(f"DEBUG: Deselect all - checkbox states: {[(ch, var.get()) for ch, var in self.batch_channel_vars.items()]}")
 
         # Update metric category plots (this should show empty plots)
-        if hasattr(self, 'batch_stats') and self.batch_stats:
+        if self.batch_stats:
             self.update_batch_metric_category_plots(self.batch_stats)
 
         # Update darkness plots (this should show empty plots)
-        if hasattr(self, 'batch_stats') and self.batch_stats:
+        if self.batch_stats:
             if hasattr(self, 'batch_combined_df'):
                 self.update_batch_darkness_plots(self.batch_stats, self.batch_combined_df)
             else:
@@ -8785,7 +8664,7 @@ class GasExchangeApp:
         self.current_batch_palette = palette
 
         # Show a status message in the status label
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text=f"  Updating plots with palette: {palette}...", 
                 foreground="black",
@@ -8826,10 +8705,7 @@ class GasExchangeApp:
             self.update_batch_metric_category_plots(self.batch_stats)
 
             # Update darkness plots if they exist
-            if hasattr(self, 'batch_combined_df') and self.batch_combined_df is not None:
-                self.update_batch_darkness_plots(self.batch_stats, self.batch_combined_df)
-            else:
-                self.update_batch_darkness_plots(self.batch_stats)
+            self.update_batch_darkness_plots(self.batch_stats, self.batch_combined_df)
 
             # Update the WUEi distribution tab
             self.update_wuei_distribution_tab()
@@ -8839,7 +8715,7 @@ class GasExchangeApp:
                 self.update_all_plots()
             
             # Show success message
-            if hasattr(self, 'slider_info_label'):
+            if self.slider_info_label is not None:
                 self.slider_info_label.config(
                     text=f"  Palette updated to: {palette}", 
                     foreground="green",
@@ -8991,7 +8867,7 @@ class GasExchangeApp:
             self.apply_changes_btn.config(state='disabled')
         
         # Reset info label
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text="Enter values, then click 'Apply Changes'", 
                 foreground="blue"
@@ -9909,7 +9785,7 @@ class GasExchangeApp:
     
     def run_llm_analysis(self):
         """Run LMM analysis on selected metric with automatic light-dark detection"""
-        if not hasattr(self, 'batch_all_processed_data') or not self.batch_all_processed_data:
+        if not self.batch_all_processed_data:
             messagebox.showwarning("Warning", "No batch data available. Run batch processing first.")
             return
 
@@ -10040,7 +9916,7 @@ class GasExchangeApp:
                     )
 
                 if lmm_df is not None and len(lmm_df) > 0:
-                    palette = self.batch_palette_var.get() if hasattr(self, 'batch_palette_var') else 'tab10'
+                    palette = self.batch_palette_var.get()
 
                     # Store analysis type for plot title
                     self.llm_analyzer.current_analysis_type = results.get('analysis_type', 'LMM')
@@ -10119,25 +9995,6 @@ class GasExchangeApp:
             else:
                 return None
 
-        # Helper function to get colors based on palette
-        def get_palette_colors(n_colors):
-            try:
-                if palette in colorblind_friendly_palettes:
-                    if isinstance(colorblind_friendly_palettes[palette], list):
-                        color_list = colorblind_friendly_palettes[palette]
-                        colors = [color_list[i % len(color_list)] for i in range(n_colors)]
-                    else:
-                        cmap = colorblind_friendly_palettes[palette]
-                        colors = cmap(np.linspace(0, 1, n_colors))
-                elif palette in plt.colormaps():
-                    cmap = plt.get_cmap(palette)
-                    colors = cmap(np.linspace(0, 1, n_colors))
-                else:
-                    colors = plt.cm.tab10(np.linspace(0, 1, n_colors))
-                return colors
-            except Exception as e:
-                return plt.cm.tab10(np.linspace(0, 1, n_colors))
-
         try:
             # Get residuals and fitted values
             fitted = model_results.fittedvalues
@@ -10162,7 +10019,7 @@ class GasExchangeApp:
 
             # 1. Residuals vs Fitted
             ax1 = axes[0, 0]
-            ax1.scatter(fitted, resid, alpha=0.6, s=30, color=get_palette_colors(1)[0])
+            ax1.scatter(fitted, resid, alpha=0.6, s=30, color=get_palette_colors(palette, 1)[0])
             ax1.axhline(0, color='red', linestyle='--', linewidth=2)
             ax1.set_xlabel('Fitted Values')
             ax1.set_ylabel('Residuals')
@@ -10231,7 +10088,7 @@ class GasExchangeApp:
                         bp = ax3.boxplot(data_for_box, positions=range(1, len(valid_time_points)+1),
                                          patch_artist=True, showmeans=True)
                 
-                        time_colors = get_palette_colors(len(valid_time_points))
+                        time_colors = get_palette_colors(palette, len(valid_time_points))
                         for i, box in enumerate(bp['boxes']):
                             box.set_facecolor(time_colors[i % len(time_colors)])
                             box.set_alpha(0.7)
@@ -10277,7 +10134,7 @@ class GasExchangeApp:
                         bp = ax4.boxplot(data_for_box, positions=range(1, len(valid_lines)+1),
                                          patch_artist=True, showmeans=True)
                 
-                        line_colors = get_palette_colors(len(valid_lines))
+                        line_colors = get_palette_colors(palette, len(valid_lines))
                         for i, box in enumerate(bp['boxes']):
                             box.set_facecolor(line_colors[i % len(line_colors)])
                             box.set_alpha(0.7)
@@ -10338,8 +10195,7 @@ class GasExchangeApp:
         text_widget.bind("<Control-A>", lambda e: text_widget.tag_add("sel", "1.0", "end-1c"))
     
         # Store menu reference
-        if not hasattr(self, '_text_menus'):
-            self._text_menus = []
+        self._text_menus = []
         self._text_menus.append(menu)
     
         return menu
@@ -10355,7 +10211,7 @@ class GasExchangeApp:
                 self.root.update()
             
                 # Show success message
-                if hasattr(self, 'slider_info_label'):
+                if self.slider_info_label is not None:
                     self.slider_info_label.config(
                         text="Text copied to clipboard", 
                         foreground="green"
@@ -10370,7 +10226,7 @@ class GasExchangeApp:
                 return True
             else:
                 # No text selected - show message
-                if hasattr(self, 'slider_info_label'):
+                if self.slider_info_label is not None:
                     self.slider_info_label.config(
                         text="No text selected to copy", 
                         foreground="orange"
@@ -10384,7 +10240,7 @@ class GasExchangeApp:
                 return False
         except tk.TclError:
             # No text selected
-            if hasattr(self, 'slider_info_label'):
+            if self.slider_info_label is not None:
                 self.slider_info_label.config(
                     text="No text selected to copy", 
                     foreground="orange"
@@ -10408,7 +10264,7 @@ class GasExchangeApp:
                 self.root.update()
             
                 # Show success message
-                if hasattr(self, 'slider_info_label'):
+                if self.slider_info_label is not None:
                     self.slider_info_label.config(
                         text=" All text copied to clipboard", 
                         foreground="green"
@@ -10673,7 +10529,7 @@ class GasExchangeApp:
     
     def run_anova_analysis_in_tab(self):
         """Run ANOVA analysis based on selected type"""
-        if not hasattr(self, 'batch_all_processed_data') or not self.batch_all_processed_data:
+        if not self.batch_all_processed_data:
             messagebox.showwarning("Warning", "No batch data available. Run batch processing first.")
             return
 
@@ -10794,7 +10650,7 @@ class GasExchangeApp:
             self.anova_results_text.update()
 
             try:
-                palette = self.batch_palette_var.get() if hasattr(self, 'batch_palette_var') else 'tab10'
+                palette = self.batch_palette_var.get()
 
                 if is_light_dark and hasattr(analyzer, 'generate_phase_anova_diagnostic_plots'):
                     fig = analyzer.generate_phase_anova_diagnostic_plots(results, combined_df, metric, palette)
@@ -10822,7 +10678,7 @@ class GasExchangeApp:
     
     def run_lmm_comparison(self):
         """Run LMM model comparison in the batch results tab"""
-        if not hasattr(self, 'batch_all_processed_data') or not self.batch_all_processed_data:
+        if not self.batch_all_processed_data:
             messagebox.showwarning("Warning", "No batch data available. Run batch processing first.")
             return
     
@@ -11234,7 +11090,7 @@ class GasExchangeApp:
 
     def run_ancova_analysis(self):
         """Run ANCOVA analysis on selected response and covariate"""
-        if not hasattr(self, 'batch_all_processed_data') or not self.batch_all_processed_data:
+        if not self.batch_all_processed_data:
             messagebox.showwarning("Warning", "No batch data available. Run batch processing first.")
             return
 
@@ -11344,7 +11200,7 @@ class GasExchangeApp:
                 self.ancova_results_text.update()
             
                 try:
-                    palette = self.batch_palette_var.get() if hasattr(self, 'batch_palette_var') else 'tab10'
+                    palette = self.batch_palette_var.get()
                     fig = self.ancova_analyzer.generate_ancova_diagnostic_plots(
                         results, 
                         combined_df, 
@@ -11905,7 +11761,7 @@ class GasExchangeApp:
         os.makedirs(plots_dir, exist_ok=True)
     
         # Get palette for colors
-        palette = self.palette_var.get() if hasattr(self, 'palette_var') else 'tab10'
+        palette = self.palette_var.get()
     
         # Generate plots for each category
         for category, plots in plot_categories.items():
@@ -11937,7 +11793,7 @@ class GasExchangeApp:
                 sorted_channels = sorted(stats_by_channel.keys())
             
                 # Generate colors for channels
-                colors = plt.cm.tab10(np.linspace(0, 1, len(sorted_channels)))
+                colors = get_palette_colors(palette, len(sorted_channels))
             
                 # Plot data for each channel with error bars
                 for i, channel in enumerate(sorted_channels):
@@ -12000,7 +11856,8 @@ class GasExchangeApp:
     
         # Sort channels alphabetically
         sorted_channels = sorted(stats_by_channel.keys())
-        colors = plt.cm.tab10(np.linspace(0, 1, len(sorted_channels)))
+        palette = self.palette_var.get()
+        colors = get_palette_colors(palette, len(sorted_channels))
     
         # Plot WUEi (left subplot)
         for i, channel in enumerate(sorted_channels):
@@ -12586,7 +12443,7 @@ class GasExchangeApp:
         ]
     
         # Get palette for colors
-        palette = self.palette_var.get() if hasattr(self, 'palette_var') else 'tab10'
+        palette = self.palette_var.get()
     
         row = 0
         for metric, title, ylabel in distribution_metrics:
@@ -12653,7 +12510,7 @@ class GasExchangeApp:
             return fig
     
         # Get colors
-        colors = plt.cm.tab10(np.linspace(0, 1, len(metric_data)))
+        colors = get_palette_colors(palette, len(metric_data))
         positions = range(1, len(metric_data) + 1)
     
         # --- LAYER 1: VIOLIN PLOT (background) ---
@@ -12776,7 +12633,7 @@ class GasExchangeApp:
             return
 
         # Get palette
-        palette = self.palette_var.get() if hasattr(self, 'palette_var') else 'tab10'
+        palette = self.palette_var.get()
 
         # Update each category tab
         for category_name, metrics_list in self.batch_metric_configs.items():
@@ -13145,11 +13002,11 @@ class GasExchangeApp:
     
         try:
             # Refresh the metric category plots
-            if hasattr(self, 'batch_stats') and self.batch_stats:
+            if self.batch_stats:
                 self.update_batch_metric_category_plots(self.batch_stats)
     
             # Refresh the darkness plots
-            if hasattr(self, 'batch_stats') and self.batch_stats:
+            if self.batch_stats:
                 if hasattr(self, 'batch_combined_df'):
                     self.update_batch_darkness_plots(self.batch_stats, self.batch_combined_df)
                 else:
@@ -13159,7 +13016,7 @@ class GasExchangeApp:
             self.update_wuei_distribution_tab()
         
             # Update status message
-            if hasattr(self, 'slider_info_label'):
+            if self.slider_info_label is not None:
                 selected_count = len(self.batch_selected_channels)
                 total_count = len(self.batch_channel_vars)
                 self.slider_info_label.config(
@@ -13226,34 +13083,12 @@ class GasExchangeApp:
             return
 
         # Get the current batch palette
-        if hasattr(self, 'batch_palette_var'):
-            palette = self.batch_palette_var.get()
-        else:
-            palette = 'tab10'
-
-        # Helper function to get colors based on palette
-        def get_palette_colors(n_colors):
-            try:
-                if palette in colorblind_friendly_palettes:
-                    if isinstance(colorblind_friendly_palettes[palette], list):
-                        color_list = colorblind_friendly_palettes[palette]
-                        colors = [color_list[i % len(color_list)] for i in range(n_colors)]
-                    else:
-                        cmap = colorblind_friendly_palettes[palette]
-                        colors = cmap(np.linspace(0, 1, n_colors))
-                elif palette in plt.colormaps():
-                    cmap = plt.get_cmap(palette)
-                    colors = cmap(np.linspace(0, 1, n_colors))
-                else:
-                    colors = plt.cm.tab10(np.linspace(0, 1, n_colors))
-                return colors
-            except Exception as e:
-                return plt.cm.tab10(np.linspace(0, 1, n_colors))
+        palette = self.batch_palette_var.get()
 
         # Sort selected channels alphabetically
         sorted_channels = sorted(filtered_stats.keys())
         num_channels = len(sorted_channels)
-        colors = get_palette_colors(num_channels)
+        colors = get_palette_colors(palette, num_channels)
 
         # Update each category
         for category_name, metrics_list in self.metric_category_configs.items():
@@ -13526,22 +13361,7 @@ class GasExchangeApp:
         num_channels = len(channels)
 
         # Get colors based on palette
-        colors = []
-        try:
-            if palette in colorblind_friendly_palettes:
-                if isinstance(colorblind_friendly_palettes[palette], list):
-                    color_list = colorblind_friendly_palettes[palette]
-                    colors = [color_list[i % len(color_list)] for i in range(num_channels)]
-                else:
-                    cmap = colorblind_friendly_palettes[palette]
-                    colors = cmap(np.linspace(0, 1, num_channels))
-            elif palette in plt.colormaps():
-                cmap = plt.get_cmap(palette)
-                colors = cmap(np.linspace(0, 1, num_channels))
-            else:
-                colors = plt.cm.tab10(np.linspace(0, 1, num_channels))
-        except Exception as e:
-            colors = plt.cm.tab10(np.linspace(0, 1, num_channels))
+        colors = get_palette_colors(palette, num_channels)
     
         # Ensure we have enough colors
         if len(colors) < num_channels:
@@ -13838,7 +13658,7 @@ class GasExchangeApp:
             break  # Only need to check first channel
     
         # Get palette
-        palette = self.batch_palette_var.get() if hasattr(self, 'batch_palette_var') else 'tab10'
+        palette = self.batch_palette_var.get()
     
         # Create a single scrollable tab with all plots
         all_plots_tab = ttk.Frame(self.batch_darkness_notebook)
@@ -13888,22 +13708,7 @@ class GasExchangeApp:
                 num_channels = len(sorted_channels)
             
                 # Get colors based on palette
-                colors = []
-                try:
-                    if palette in colorblind_friendly_palettes:
-                        if isinstance(colorblind_friendly_palettes[palette], list):
-                            color_list = colorblind_friendly_palettes[palette]
-                            colors = [color_list[i % len(color_list)] for i in range(num_channels)]
-                        else:
-                            cmap = colorblind_friendly_palettes[palette]
-                            colors = cmap(np.linspace(0, 1, num_channels))
-                    elif palette in plt.colormaps():
-                        cmap = plt.get_cmap(palette)
-                        colors = cmap(np.linspace(0, 1, num_channels))
-                    else:
-                        colors = plt.cm.tab10(np.linspace(0, 1, num_channels))
-                except Exception as e:
-                    colors = plt.cm.tab10(np.linspace(0, 1, num_channels))
+                colors = get_palette_colors(palette, num_channels)
             
                 # Plot data for each channel with error bars (mean ± SEM)
                 for i, channel in enumerate(sorted_channels):
@@ -14179,7 +13984,7 @@ class GasExchangeApp:
             return fig
     
         # Get colors
-        colors = plt.cm.tab10(np.linspace(0, 1, len(metric_data)))
+        colors = get_palette_colors(palette, np.linspace(0, 1, len(metric_data)))
         positions = range(1, len(metric_data) + 1)
     
         # --- LAYER 1: VIOLIN PLOT (background) ---
@@ -14321,7 +14126,7 @@ class GasExchangeApp:
             return
     
         # Get palette
-        palette = self.palette_var.get() if hasattr(self, 'palette_var') else 'tab10'
+        palette = self.palette_var.get()
     
         # Create WUEi distribution plot (main distribution plot)
         if 'WUEi' in combined_df.columns:
@@ -14450,7 +14255,7 @@ class GasExchangeApp:
        plt.close('all')  # Close all existing figures before creating new ones
 
        # Check if we have batch data available
-       if not hasattr(self, 'batch_all_processed_data') or not self.batch_all_processed_data:
+       if not self.batch_all_processed_data:
            # Show message in the plot container
            if hasattr(self, 'plot_container_in_anova') and self.plot_container_in_anova.winfo_exists():
                for widget in self.plot_container_in_anova.winfo_children():
@@ -14530,10 +14335,7 @@ class GasExchangeApp:
                return
 
            # Get palette from the batch palette combo
-           if hasattr(self, 'batch_palette_var'):
-               palette = self.batch_palette_var.get()
-           else:
-               palette = 'tab10'
+           palette = self.batch_palette_var.get()
         
            print(f"Using palette for WUEi distribution: {palette}")
 
@@ -14612,27 +14414,6 @@ class GasExchangeApp:
             ax.set_axis_off()
             return fig
     
-        # Helper function to get colors based on palette
-        def get_palette_colors(n_colors):
-            try:
-                # Check if palette is in colorblind_friendly_palettes (from main app)
-                if palette in colorblind_friendly_palettes:
-                    if isinstance(colorblind_friendly_palettes[palette], list):
-                        color_list = colorblind_friendly_palettes[palette]
-                        colors = [color_list[i % len(color_list)] for i in range(n_colors)]
-                    else:
-                        cmap = colorblind_friendly_palettes[palette]
-                        colors = cmap(np.linspace(0, 1, n_colors))
-                elif palette in plt.colormaps():
-                    cmap = plt.get_cmap(palette)
-                    colors = cmap(np.linspace(0, 1, n_colors))
-                else:
-                    colors = plt.cm.tab10(np.linspace(0, 1, n_colors))
-                return colors
-            except Exception as e:
-                print(f"Warning: Could not get colors for palette '{palette}': {e}")
-                return plt.cm.tab10(np.linspace(0, 1, n_colors))
-    
         fig, ax = plt.subplots(figsize=(12, 8))
     
         # Use Channel_base for grouping (this has bracketed numbers removed)
@@ -14659,7 +14440,7 @@ class GasExchangeApp:
             return fig
     
         # Get colors using the palette
-        colors = get_palette_colors(len(metric_data))
+        colors = get_palette_colors(palette, len(metric_data))
         positions = range(1, len(metric_data) + 1)
     
         # --- LAYER 1: VIOLIN PLOT (background) ---
@@ -14762,7 +14543,7 @@ class GasExchangeApp:
     
     def create_filtered_wuei_plot(self, selected_channels, output_dir):
         """Create a filtered WUEi distribution plot for selected channels only"""
-        if not hasattr(self, 'batch_all_processed_data') or not self.batch_all_processed_data:
+        if not self.batch_all_processed_data:
             print("No batch data available for filtered plot")
             return
     
@@ -14799,7 +14580,7 @@ class GasExchangeApp:
                 return
         
             # Get colors for channels
-            colors = plt.cm.tab10(np.linspace(0, 1, len(wuei_data)))
+            colors = get_palette_colors(palette, np.linspace(0, 1, len(wuei_data)))
             positions = range(1, len(wuei_data) + 1)
         
             # --- LAYER 1: VIOLIN PLOT (background) ---
@@ -15033,32 +14814,10 @@ class GasExchangeApp:
             return
 
         # Get the current batch palette
-        if hasattr(self, 'batch_palette_var'):
-            palette = self.batch_palette_var.get()
-        else:
-            palette = 'tab10'
+        palette = self.batch_palette_var.get()
     
         print(f"Using batch palette: {palette}")
         print(f"Filtered channels: {list(filtered_stats.keys())}")
-    
-        # Helper function to get colors based on palette
-        def get_palette_colors(n_colors):
-            try:
-                if palette in colorblind_friendly_palettes:
-                    if isinstance(colorblind_friendly_palettes[palette], list):
-                        color_list = colorblind_friendly_palettes[palette]
-                        colors = [color_list[i % len(color_list)] for i in range(n_colors)]
-                    else:
-                        cmap = colorblind_friendly_palettes[palette]
-                        colors = cmap(np.linspace(0, 1, n_colors))
-                elif palette in plt.colormaps():
-                    cmap = plt.get_cmap(palette)
-                    colors = cmap(np.linspace(0, 1, n_colors))
-                else:
-                    colors = plt.cm.tab10(np.linspace(0, 1, n_colors))
-                return colors
-            except Exception as e:
-                return plt.cm.tab10(np.linspace(0, 1, n_colors))
     
         # Define ALL plots to display - same as before
         plot_categories = {
@@ -15173,7 +14932,7 @@ class GasExchangeApp:
                 num_channels = len(sorted_channels)
         
                 # Get colors using the palette
-                colors = get_palette_colors(num_channels)
+                colors = get_palette_colors(palette, num_channels)
         
                 # Plot data for each selected channel with error bars
                 for i, channel in enumerate(sorted_channels):
@@ -15264,26 +15023,7 @@ class GasExchangeApp:
             return
     
         # Get the current palette
-        palette = self.palette_var.get() if hasattr(self, 'palette_var') else 'tab10'
-    
-        # Helper function to get colors based on palette
-        def get_palette_colors(n_colors):
-            try:
-                if palette in colorblind_friendly_palettes:
-                    if isinstance(colorblind_friendly_palettes[palette], list):
-                        color_list = colorblind_friendly_palettes[palette]
-                        colors = [color_list[i % len(color_list)] for i in range(n_colors)]
-                    else:
-                        cmap = colorblind_friendly_palettes[palette]
-                        colors = cmap(np.linspace(0, 1, n_colors))
-                elif palette in plt.colormaps():
-                    cmap = plt.get_cmap(palette)
-                    colors = cmap(np.linspace(0, 1, n_colors))
-                else:
-                    colors = plt.cm.tab10(np.linspace(0, 1, n_colors))
-                return colors
-            except Exception as e:
-                return plt.cm.tab10(np.linspace(0, 1, n_colors))
+        palette = self.palette_var.get()
     
         # Create dual plot
         fig, ax = plt.subplots(figsize=(14, 6))
@@ -15293,7 +15033,7 @@ class GasExchangeApp:
         num_channels = len(sorted_channels)
     
         # Get colors using the palette
-        colors = get_palette_colors(num_channels)
+        colors = get_palette_colors(palette, num_channels)
     
         # Plot data for each base channel with error bars for both metrics
         for i, channel in enumerate(sorted_channels):
@@ -15378,7 +15118,7 @@ class GasExchangeApp:
         # Always enable if the button exists and we have data
         if self.original_calculated_data is not None:
             self.apply_changes_btn.config(state='normal')
-            if hasattr(self, 'slider_info_label'):
+            if self.slider_info_label is not None:
                 self.slider_info_label.config(
                     text="Changes pending - click 'Apply Changes'", 
                     foreground="orange"
@@ -15408,7 +15148,7 @@ class GasExchangeApp:
             self.time0_shift_var.set("0")
 
         # Show processing message
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text="ADJUSTING TIME FRAME,\nIT WILL NOT BE PROPAGATED TO EXTRA TABS AUTOMATICALLY,\nPLEASE WAIT...", 
                 foreground="black",
@@ -15448,7 +15188,7 @@ class GasExchangeApp:
         self.update_shift_time_info()
 
         # Update info label
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(text="Changes applied successfully!", foreground="green")
 
         # Reset info label after delay - ADD THIS SECTION
@@ -15569,7 +15309,7 @@ class GasExchangeApp:
     
         # Show status message about channel visibility BEFORE updates
         if removed_channels or added_channels:
-            if hasattr(self, 'slider_info_label'):
+            if self.slider_info_label is not None:
                 if removed_channels:
                     channel_text = ', '.join(removed_channels)
                     message = f"Hiding channel{'s' if len(removed_channels) > 1 else ''}: {channel_text}"
@@ -15596,9 +15336,9 @@ class GasExchangeApp:
         self.update_all_plots()
     
         # Also update darkness and radiation tables if they exist
-        if hasattr(self, 'darkness_data') and self.darkness_data is not None:
+        if self.darkness_data is not None:
             self.update_darkness_data_table()
-        if hasattr(self, 'radiation_data') and self.radiation_data is not None:
+        if self.radiation_data is not None:
             self.update_radiation_data_table()
     
         # After updates, schedule clearing the message (but with longer delay)
@@ -15711,7 +15451,7 @@ class GasExchangeApp:
         # Check if entries have changed from initial values
         if self.check_entry_changes():
             self.apply_changes_btn.config(state='normal')
-            if hasattr(self, 'slider_info_label'):
+            if self.slider_info_label is not None:
                 self.slider_info_label.config(
                     text="Changes pending - click 'Apply Changes'", 
                     foreground="orange"
@@ -16508,7 +16248,7 @@ Commercial use inquiries should be directed to the email above.
             valid_channels = []
             for display_channel in self.selected_channels:
                 actual_channel = display_channel
-                if hasattr(self, 'channel_names') and self.channel_names:
+                if self.channel_names:
                     if display_channel in self.channel_names.values():
                         for orig_name, new_name in self.channel_names.items():
                             if new_name == display_channel:
@@ -16990,7 +16730,7 @@ Commercial use inquiries should be directed to the email above.
             for display_channel in self.selected_channels:
                 # Check if this is a renamed channel
                 actual_channel = display_channel
-                if hasattr(self, 'channel_names') and self.channel_names:
+                if self.channel_names:
                     if display_channel in self.channel_names.values():
                         # Find the original name
                         for orig_name, new_name in self.channel_names.items():
@@ -17339,7 +17079,7 @@ Commercial use inquiries should be directed to the email above.
             cmap = plt.get_cmap(palette)
             colors = cmap(np.linspace(0, 1, len(wuei_data)))
         else:
-            colors = plt.cm.tab10(np.linspace(0, 1, len(wuei_data)))
+            colors = get_palette_colors(palette, np.linspace(0, 1, len(wuei_data)))
         
         positions = range(1, len(wuei_data) + 1)
         
@@ -18046,7 +17786,7 @@ principles and standard gas exchange measurement protocols.
         self.root.update()  # Force UI update
 
         # Show a prominent loading message in the status area
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text="PROCESSING FILE, PLEASE WAIT UNTIL COMPLETED...", 
                 foreground="black",
@@ -18065,8 +17805,7 @@ principles and standard gas exchange measurement protocols.
                                         header=None, decimal=',')
     
             # Show processing frames
-            if hasattr(self, 'processing_frame'):
-                self.processing_frame.grid(row=2, column=0, sticky=(tk.W, tk.E), pady=(10, 0))
+            self.processing_frame.grid(row=2, column=0, sticky=(tk.W, tk.E), pady=(10, 0))
             if hasattr(self, 'time_range_frame'):
                 self.time_range_frame.grid(row=3, column=0, sticky=(tk.W, tk.E), pady=(10, 0))
     
@@ -18083,8 +17822,8 @@ principles and standard gas exchange measurement protocols.
             self.update_shift_time_info()
     
             # Initialize Apply Changes button as disabled
-            if hasattr(self, 'apply_changes_btn'):
-                self.apply_changes_btn.config(state='disabled')
+            if self.apply_changes_btn is not None:
+                self.apply_changes_btn.config(state='normal')
     
             # Store initial entry values for comparison
             self.initial_entry_values = {
@@ -18094,7 +17833,7 @@ principles and standard gas exchange measurement protocols.
             }
     
             # Update info label to normal state - DO THIS ONLY ONCE
-            if hasattr(self, 'slider_info_label'):
+            if self.slider_info_label is not None:
                 self.slider_info_label.config(
                     text="Enter values, then click 'Apply Changes'", 
                     foreground="blue",
@@ -18103,8 +17842,8 @@ principles and standard gas exchange measurement protocols.
                 )
     
             # Initialize Apply Changes button as disabled
-            if hasattr(self, 'apply_changes_btn'):
-                self.apply_changes_btn.config(state='disabled')
+            if self.apply_changes_btn is not None:
+                self.apply_changes_btn.config(state='normal')
     
             # Store initial slider values for comparison
             self.initial_slider_values = {
@@ -18122,7 +17861,7 @@ principles and standard gas exchange measurement protocols.
         except Exception as e:
             # Re-enable process button on error
             self.process_btn.config(state='normal', text="Process File")
-            if hasattr(self, 'slider_info_label'):
+            if self.slider_info_label is not None:
                 self.slider_info_label.config(
                     text="Error processing file", 
                     foreground="red"
@@ -18148,7 +17887,7 @@ principles and standard gas exchange measurement protocols.
         data.columns = column_names
     
         # Update progress message
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text="Processing data, this process will take a bit...", 
                 foreground="white",
@@ -18188,13 +17927,12 @@ principles and standard gas exchange measurement protocols.
         }
     
         # Enable Apply Changes button
-        if hasattr(self, 'apply_changes_btn'):
-            self.apply_changes_btn.config(state='disabled')
+        if self.apply_changes_btn is not None:
+            self.apply_changes_btn.config(state='normal')
     
         # ============ SHOW ALL HIDDEN FRAMES ============
         # Show processing controls frame
-        if hasattr(self, 'processing_frame'):
-            self.processing_frame.grid(row=2, column=0, sticky=(tk.W, tk.E), pady=(0, 15), padx=10)
+        self.processing_frame.grid(row=2, column=0, sticky=(tk.W, tk.E), pady=(0, 15), padx=10)
     
         # Show time range info frame
         if hasattr(self, 'time_range_frame'):
@@ -18636,7 +18374,7 @@ principles and standard gas exchange measurement protocols.
             return
 
         # Show processing message
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text="PROCESSING CHANNEL RENAMES, PLEASE WAIT...", 
                 foreground="black",
@@ -18649,7 +18387,7 @@ principles and standard gas exchange measurement protocols.
     
         # Store old darkness settings before clearing
         old_darkness_settings = {}
-        if hasattr(self, 'darkness_settings') and self.darkness_settings:
+        if self.darkness_settings:
             old_darkness_settings = self.darkness_settings.copy()
 
         # Clear existing channel names dictionary
@@ -18721,7 +18459,7 @@ principles and standard gas exchange measurement protocols.
             self.update_all_plots()
 
             # Clear processing message and show success
-            if hasattr(self, 'slider_info_label'):
+            if self.slider_info_label is not None:
                 self.slider_info_label.config(
                     text=f"Channel names updated: {', '.join(self.channel_names.values())}", 
                     foreground="green",
@@ -18739,7 +18477,7 @@ principles and standard gas exchange measurement protocols.
             messagebox.showinfo("Success", f"Channel names updated: {', '.join(self.channel_names.values())}")
         else:
             # Clear processing message if no changes
-            if hasattr(self, 'slider_info_label'):
+            if self.slider_info_label is not None:
                 self.slider_info_label.config(
                     text="No channel name changes detected", 
                     foreground="orange",
@@ -18761,7 +18499,7 @@ principles and standard gas exchange measurement protocols.
             return
           
         # Show processing message
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text="PROCESSING LEAF AREA UPDATES, PLEASE WAIT...", 
                 foreground="black",
@@ -18812,7 +18550,7 @@ principles and standard gas exchange measurement protocols.
         self.update_all_plots()
         
         # Clear processing message and show success
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text=" Leaf area updated successfully!", 
                 foreground="green",
@@ -18837,7 +18575,7 @@ principles and standard gas exchange measurement protocols.
             return
         
         # Show processing message
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text="PROCESSING AIR FLOW RATE UPDATES, PLEASE WAIT...", 
                 foreground="black",
@@ -18888,7 +18626,7 @@ principles and standard gas exchange measurement protocols.
         self.update_all_plots()
         
         # Clear processing message and show success
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text=" Air flow rate updated successfully!", 
                 foreground="green",
@@ -18914,7 +18652,7 @@ principles and standard gas exchange measurement protocols.
         
         
         # Show processing message
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text="PROCESSING RADIATION UPDATES, PLEASE WAIT... ", 
                 foreground="black",
@@ -18966,7 +18704,7 @@ principles and standard gas exchange measurement protocols.
         self.update_all_plots()
         
         # Clear processing message and show success
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text=" Absorbed radiation updated successfully!", 
                 foreground="green",
@@ -18990,7 +18728,7 @@ principles and standard gas exchange measurement protocols.
             return
         
         # Show processing message
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text="PROCESSING BOUNDARY LAYER UPDATES, PLEASE WAIT...", 
                 foreground="black",
@@ -19041,7 +18779,7 @@ principles and standard gas exchange measurement protocols.
         self.update_all_plots()
         
         # Clear processing message and show success
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text=" Boundary layer conductance updated successfully!", 
                 foreground="green",
@@ -19066,7 +18804,7 @@ principles and standard gas exchange measurement protocols.
             return
         
         # Show processing message
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text="PROCESSING CUTIC CONDUCTANCE UPDATES, PLEASE WAIT...", 
                 foreground="black",
@@ -19118,7 +18856,7 @@ principles and standard gas exchange measurement protocols.
         self.update_all_plots()
         
         # Clear processing message and show success
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text=" Cuticular conductance updated successfully!", 
                 foreground="green",
@@ -19148,7 +18886,7 @@ principles and standard gas exchange measurement protocols.
             return
 
         # Show processing message
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text="PROCESSING DARKNESS SETTINGS, PLEASE WAIT...", 
                 foreground="yellow",
@@ -19242,7 +18980,7 @@ principles and standard gas exchange measurement protocols.
                         print(f"Channel {channel_str}: Combined times: {all_times}")
                     
                     except ValueError:
-                        if hasattr(self, 'slider_info_label'):
+                        if self.slider_info_label is not None:
                             self.slider_info_label.config(
                                 text="Error in darkness settings - please use integers only", 
                                 foreground="red"
@@ -19262,7 +19000,7 @@ principles and standard gas exchange measurement protocols.
         self.update_darkness_inputs_from_settings()
 
         # Clear processing message and show success
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             manual_count = sum(1 for v in self.darkness_settings.values() 
                               if v.get('type') == 'manual' and v.get('manual_times'))
             auto_count = sum(1 for v in self.darkness_settings.values() 
@@ -19315,7 +19053,7 @@ principles and standard gas exchange measurement protocols.
             entry_widget.delete(0, tk.END)
         
             # Check if there's a MANUAL setting for this channel
-            if hasattr(self, 'darkness_settings') and self.darkness_settings:
+            if self.darkness_settings:
                 if channel_str in self.darkness_settings:
                     settings = self.darkness_settings[channel_str]
                     # Only show manual times if they exist and it's a manual type
@@ -19347,7 +19085,7 @@ principles and standard gas exchange measurement protocols.
             return
     
         # Show processing message
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             self.slider_info_label.config(
                 text="PROCESSING RADIATION INTERVALS, PLEASE WAIT...", 
                 foreground="black",
@@ -19409,7 +19147,7 @@ principles and standard gas exchange measurement protocols.
         self.update_radiation_data()  
     
         # Clear processing message and show success
-        if hasattr(self, 'slider_info_label'):
+        if self.slider_info_label is not None:
             if has_entries:
                 total_intervals = sum(len(intervals) for intervals in self.radiation_settings.values())
                 self.slider_info_label.config(
@@ -19581,9 +19319,8 @@ principles and standard gas exchange measurement protocols.
         self.radiation_data = None
         
         # Clear input fields using dictionary
-        if hasattr(self, 'radiation_widgets'):
-            for channel_str, entry_widget in self.radiation_widgets.items():
-                entry_widget.delete(0, tk.END)
+        for channel_str, entry_widget in self.darkness_widgets.items():
+            entry_widget.delete(0, tk.END)
         
         # Refresh plots to show original data
         self.update_all_plots()
@@ -19633,7 +19370,7 @@ principles and standard gas exchange measurement protocols.
             print(f"No darkness settings to apply")
     
         # Apply channel renaming to the darkness data for display
-        if hasattr(self, 'channel_names') and self.channel_names:
+        if self.channel_names:
             # Create a copy to avoid modifying original
             df_display = df.copy()
         
@@ -20258,7 +19995,7 @@ principles and standard gas exchange measurement protocols.
     
             # --- ONLY SHOW MANUAL ENTRIES IN THE INPUT BOXES ---
             # Auto-detected values are for plotting only and should NOT appear in input boxes
-            if hasattr(self, 'darkness_settings') and self.darkness_settings:
+            if self.darkness_settings:
             
                 # Look for settings with this exact channel name
                 if channel_str in self.darkness_settings:
@@ -20652,7 +20389,7 @@ principles and standard gas exchange measurement protocols.
         
             # Map the stored channel name to its current display name
             current_display_name = channel_str
-            if hasattr(self, 'channel_names') and self.channel_names:
+            if self.channel_names:
                 if channel_str in self.channel_names:
                     current_display_name = self.channel_names[channel_str]
                 elif channel_str in self.channel_names.values():
