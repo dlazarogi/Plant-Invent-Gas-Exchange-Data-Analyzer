@@ -1213,6 +1213,58 @@ def make_dual_channel_plot(df, col_a, col_b, title=None, ylab=None,
     
     return fig
 
+def create_WUEi_boxplot(df, palette='tab10'):
+    # Close any existing figure to prevent accumulation
+    plt.close('all')
+    
+    if df is None or len(df) == 0 or 'WUEi' not in df.columns:
+        fig, ax = plt.subplots(figsize=(12, 6))
+        ax.text(0.5, 0.5, 'No data available', ha='center', va='center', fontsize=12)
+        ax.set_axis_off()
+        return fig
+    
+    fig, ax = plt.subplots(figsize=(12, 6))
+    # Prepare data for boxplot
+    channels = df['Channel'].unique()
+    wuei_data = []
+    channel_labels = []
+    
+    for channel in channels:
+        channel_data = df[df['Channel'] == channel]
+        wuei_values = channel_data['WUEi'].dropna()
+        if len(wuei_values) > 0:
+            wuei_data.append(wuei_values)
+            channel_labels.append(str(channel))
+    
+    if not wuei_data:
+        ax.text(0.5, 0.5, 'No WUEi data available', ha='center', va='center', fontsize=12)
+        return fig
+    
+    # Create boxplot - NO TIME AXIS FOR BOXPLOTS (distribution by channel)
+    positions = range(1, len(wuei_data) + 1)
+    box_plot = ax.boxplot(wuei_data, positions=positions, patch_artist=True)
+    
+    # Apply colors
+    colors = get_palette_colors(palette, len(wuei_data))
+    
+    for patch, color in zip(box_plot['boxes'], colors):
+        patch.set_facecolor(color)
+        patch.set_alpha(0.6)
+    
+    # Add individual data points
+    for i, data in enumerate(wuei_data):
+        x = np.random.normal(i + 1, 0.04, size=len(data))
+        ax.scatter(x, data, alpha=0.6, color=colors[i], s=20)
+    
+    ax.set_title('WUEi Distribution by Channel', fontsize=14, fontweight='bold')
+    ax.set_xlabel('Channel', fontsize=12)  # NOT Time - this is distribution plot
+    ax.set_ylabel('WUEi (µmol CO₂ / mol H₂O)', fontsize=12)
+    ax.set_xticks(positions)
+    ax.set_xticklabels(channel_labels, rotation=45, ha='right')
+    ax.grid(True, alpha=0.3, linestyle='--')
+    
+    return fig
+
 def create_WUEi_comparison_plot(df, palette='tab10'):
     """Create layered violin plot (background) and boxplot (foreground) for WUEi"""
     # Close any existing figure to prevent accumulation
@@ -6734,92 +6786,258 @@ class ANCOVAAnalyzer:
         })
     
         # Remove rows with NaN values
+        # Convert response and covariate to numeric.
+        analysis_df['response'] = pd.to_numeric(
+            analysis_df['response'], errors='coerce'
+        )
+
+        analysis_df['covariate'] = pd.to_numeric(
+            analysis_df['covariate'], errors='coerce'
+        )
+
+        # Identify invalid numeric values.
+        invalid_response = analysis_df['response'].isna()
+        invalid_covariate = analysis_df['covariate'].isna()
+
+        invalid_group = (
+            analysis_df['group'].isna() |
+            analysis_df['group'].astype(str).str.strip().eq('')
+        )
+
+        # Remove missing and invalid observations.
         initial_rows = len(analysis_df)
-        analysis_df = analysis_df.dropna()
+
+        analysis_df = analysis_df.loc[
+            ~(invalid_response | invalid_covariate | invalid_group)
+        ].copy()
+
+        # Remove infinite values.
+        finite_mask = (
+            np.isfinite(analysis_df['response']) &
+            np.isfinite(analysis_df['covariate'])
+        )
+
+        n_nonfinite = int((~finite_mask).sum())
+
+        analysis_df = analysis_df.loc[finite_mask].copy()
+
         removed_rows = initial_rows - len(analysis_df)
-    
+
         if removed_rows > 0:
-            validation_warnings.append(f"Removed {removed_rows} rows with missing values")
-    
-        # Check group sizes
+            validation_warnings.append(
+                f"Removed {removed_rows} rows with missing or invalid values"
+            )
+
+        if n_nonfinite > 0:
+            validation_warnings.append(
+                f"Removed {n_nonfinite} rows containing infinite values"
+            )
+
+        if analysis_df.empty:
+            return None, {
+                'errors': ['No valid observations remain after cleaning'],
+                'warnings': validation_warnings
+            }
+
+        # Remove unused categories and check group counts.
+        analysis_df['group'] = analysis_df['group'].astype(str)
+
         group_counts = analysis_df.groupby('group').size()
-        small_groups = group_counts[group_counts < 3].index.tolist()
-        if small_groups:
-            validation_warnings.append(f"Groups with <3 observations: {small_groups}")
-            if any(group_counts < 2):
-                validation_errors.append(f"Groups with <2 observations: {[g for g in group_counts[group_counts < 2].index.tolist()]}")
-                return None, {'errors': validation_errors, 'warnings': validation_warnings}
-    
-        # Check for sufficient variation in covariate
-        covariate_std = analysis_df['covariate'].std()
-        if covariate_std < 1e-6:
-            validation_warnings.append("Covariate has near-zero variance - ANCOVA may not be meaningful")
-    
-        # Check for constant response within groups
-        for group in group_counts.index:
-            group_data = analysis_df[analysis_df['group'] == group]
-            if group_data['response'].std() < 1e-6:
-                validation_warnings.append(f"Group '{group}' has near-zero response variance")
-    
+
+        if len(group_counts) < 2:
+            return None, {
+                'errors': ['At least two groups are required'],
+                'warnings': validation_warnings
+            }
+
+        if (group_counts < 3).any():
+            validation_warnings.append(
+                'Some groups contain fewer than 3 observations: '
+                f'{group_counts[group_counts < 3].to_dict()}'
+            )
+
+        if (group_counts < 2).any():
+            return None, {
+                'errors': [
+                    'Some groups contain fewer than 2 observations'
+                ],
+                'warnings': validation_warnings
+            }
+
+        # Check within-group covariate variation.
+        for group, group_data in analysis_df.groupby('group'):
+
+            if group_data['covariate'].nunique() < 2:
+                validation_errors.append(
+                    f"Group '{group}' has no covariate variation"
+                )
+
+        if validation_errors:
+            return None, {
+                'errors': validation_errors,
+                'warnings': validation_warnings
+            }
+
+        # Check covariate overlap between groups.
+        ranges = analysis_df.groupby('group')['covariate'].agg(
+            ['min', 'max']
+        )
+
+        common_min = float(ranges['min'].max())
+        common_max = float(ranges['max'].min())
+
+        if common_min > common_max:
+            validation_warnings.append(
+                'Groups have no common covariate range. '
+                'Adjusted comparisons may require extrapolation.'
+            )
+        else:
+            validation_warnings.append(
+                f'Common covariate range: {common_min:.4f} to {common_max:.4f}'
+            )
+
+        # Check overall variation.
+        if analysis_df['covariate'].std() < 1e-6:
+            validation_warnings.append(
+                'Covariate has near-zero overall variance'
+            )
+
         return analysis_df, {
             'errors': validation_errors,
             'warnings': validation_warnings,
             'n_removed': removed_rows,
-            'group_counts': group_counts.to_dict()
+            'group_counts': group_counts.to_dict(),
+            'common_covariate_range': (
+                (common_min, common_max)
+                if common_min <= common_max else None
+            )
         }
-    
-    def test_homogeneity_of_slopes(self, analysis_df):
+
+    def test_homogeneity_of_slopes(self, analysis_df, alpha=0.05):
         """
-        Test the homogeneity of regression slopes assumption (ANCOVA assumption)
+        Test whether group-specific covariate slopes differ.
+
+        A non-significant result is not interpreted as proof
+        that slopes are equivalent.
         """
         try:
             import statsmodels.api as sm
             from statsmodels.formula.api import ols
-            
-            # Fit model with interaction term
-            model_interaction = ols('response ~ C(group) * covariate', data=analysis_df).fit()
-            anova_table = sm.stats.anova_lm(model_interaction, typ=2)
-            
-            # Extract interaction p-value
-            interaction_p = anova_table.loc['C(group):covariate', 'PR(>F)']
-            interaction_F = anova_table.loc['C(group):covariate', 'F']
-            interaction_df = anova_table.loc['C(group):covariate', 'df']
-            interaction_df_resid = anova_table.loc['Residual', 'df']
-            
-            slopes_homogeneous = interaction_p > 0.05
-            
-            # Also calculate within-group slopes for interpretation
+            from scipy.stats import linregress
+
+            model_interaction = ols(
+                'response ~ C(group) * covariate',
+                data=analysis_df
+            ).fit()
+
+            anova_table = sm.stats.anova_lm(
+                model_interaction, typ=2
+            )
+
+            interaction_row = anova_table.loc[
+                'C(group):covariate'
+            ]
+
+            interaction_p = float(
+                interaction_row['PR(>F)']
+            )
+
+            interaction_F = float(
+                interaction_row['F']
+            )
+
+            interaction_df = float(
+                interaction_row['df']
+            )
+
+            residual_df = float(
+                anova_table.loc['Residual', 'df']
+            )
+
+            if interaction_p < alpha:
+                status = 'different'
+                slopes_homogeneous = False
+                interpretation = (
+                    'Evidence of different covariate-response slopes '
+                    'between groups.'
+                )
+            else:
+                status = 'no_detected_difference'
+                slopes_homogeneous = None
+                interpretation = (
+                    'No statistically significant slope differences detected. '
+                    'This does not demonstrate equivalence of slopes.'
+                )
+
+            # Calculate group-specific descriptive slopes.
             group_slopes = {}
-            groups = analysis_df['group'].unique()
-            for group in groups:
-                group_data = analysis_df[analysis_df['group'] == group]
-                if len(group_data) >= 2:
-                    from scipy.stats import linregress
-                    slope, intercept, r_value, p_value, std_err = linregress(
-                        group_data['covariate'], group_data['response']
+
+            for group in analysis_df['group'].unique():
+
+                group_data = analysis_df[
+                    analysis_df['group'] == group
+                ]
+
+                if (
+                    len(group_data) >= 3 and
+                    group_data['covariate'].nunique() >= 2
+                ):
+
+                    slope, intercept, r_value, p_value, std_err = (
+                        linregress(
+                            group_data['covariate'],
+                            group_data['response']
+                        )
                     )
-                    group_slopes[group] = {
-                        'slope': slope,
-                        'r_squared': r_value**2,
-                        'p_value': p_value,
-                        'std_err': std_err,
-                        'n': len(group_data)
+
+                    group_slopes[str(group)] = {
+                        'slope': float(slope),
+                        'intercept': float(intercept),
+                        'r_squared': float(r_value ** 2),
+                        'p_value': float(p_value),
+                        'std_err': float(std_err),
+                        'n': int(len(group_data))
                     }
-            
+
+            # Check whether groups have a common covariate range.
+            ranges = analysis_df.groupby('group')['covariate'].agg(
+                ['min', 'max']
+            )
+
+            common_min = float(ranges['min'].max())
+            common_max = float(ranges['max'].min())
+
+            common_support = common_min <= common_max
+
             return {
                 'p_value': interaction_p,
                 'F_statistic': interaction_F,
                 'df': interaction_df,
-                'df_residual': interaction_df_resid,
+                'df_residual': residual_df,
+                'alpha': alpha,
+                'status': status,
                 'slopes_homogeneous': slopes_homogeneous,
                 'group_slopes': group_slopes,
-                'interpretation': 'Slopes are homogeneous (assumption met)' if slopes_homogeneous 
-                                 else 'Slopes differ significantly (assumption violated)',
-                'note': "If slopes are not homogeneous, consider using ANCOVA with interaction or separate group analyses"
+                'common_covariate_range': (
+                    (common_min, common_max)
+                    if common_support else None
+                ),
+                'common_covariate_support': common_support,
+                'interpretation': interpretation,
+                'note': (
+                    'Consider the magnitude and uncertainty of slope '
+                    'differences, sample size, and covariate overlap. '
+                    'A non-significant interaction is not proof of '
+                    'equivalent slopes.'
+                )
             }
-            
+
         except Exception as e:
-            return {'error': str(e)}
+            return {
+                'error': str(e),
+                'status': 'inconclusive',
+                'slopes_homogeneous': None
+            }
     
     def generate_ancova_diagnostic_plots(self, results, df, metric, palette='tab10'):
         """Generate diagnostic plots for ANCOVA analysis."""
@@ -6877,8 +7095,6 @@ class ANCOVAAnalyzer:
                         'group': groups
                     })
                     # Add dummy data for plotting
-                    analysis_df['response'] = 0
-                    analysis_df['covariate'] = 0
                     print(f"Created minimal analysis_df with {len(analysis_df)} rows")
 
         # ============ CHECK MODEL ============
@@ -6895,7 +7111,7 @@ class ANCOVAAnalyzer:
         fitted = model.fittedvalues
 
         # ============ CREATE FIGURE ============
-        fig, axes = plt.subplots(3, 2, figsize=(16, 18))
+        fig, axes = plt.subplots(5, 2, figsize=(16, 28))
         response_display = results.get('response_info', {}).get('display_name', 
                     results.get('response_var', 'Unknown'))
         covariate_display = results.get('covariate_info', {}).get('display', 
@@ -7070,6 +7286,275 @@ class ANCOVAAnalyzer:
         # 6. Effect Size Visualization - FIXED
         ax6 = axes[2, 1]
 
+        # 7. Residuals versus covariate
+        ax7 = axes[3, 0]
+
+        if len(analysis_df) == len(resid):
+
+            ax7.scatter(
+                analysis_df['covariate'],
+                resid,
+                alpha=0.6,
+                s=30
+            )
+
+            ax7.axhline(
+                0,
+                color='red',
+                linestyle='--'
+            )
+
+            if len(resid) > 10:
+                from statsmodels.nonparametric.smoothers_lowess import lowess
+
+                smooth = lowess(
+                    resid,
+                    analysis_df['covariate'],
+                    frac=0.6
+                )
+
+                ax7.plot(
+                    smooth[:, 0],
+                    smooth[:, 1],
+                    linewidth=2,
+                    label='LOWESS'
+                )
+
+                ax7.legend()
+
+            ax7.set_title('Residuals versus Covariate')
+            ax7.set_xlabel('Covariate')
+            ax7.set_ylabel('Residuals')
+            ax7.grid(True, alpha=0.3)
+
+        else:
+            ax7.text(
+                0.5, 0.5,
+                'Observation alignment unavailable',
+                ha='center',
+                va='center'
+            )
+
+        # 8. Covariate distribution and overlap
+        ax8 = axes[3, 1]
+
+        # Check if analysis_df has the required columns
+        if (
+            analysis_df is not None
+            and 'group' in analysis_df.columns
+            and 'covariate' in analysis_df.columns
+            and len(analysis_df) > 0
+        ):
+            groups = analysis_df['group'].dropna().unique()
+            covariate_data = []
+            group_labels = []
+
+            for g in groups:
+                mask = analysis_df['group'] == g
+                values = analysis_df.loc[mask, 'covariate'].dropna().values
+
+                if len(values) > 0:
+                    covariate_data.append(values)
+                    group_labels.append(str(g))
+
+            if covariate_data:
+                try:
+                    bp = ax8.boxplot(
+                        covariate_data,
+                        tick_labels=group_labels,
+                        patch_artist=True
+                    )
+                except TypeError:
+                    bp = ax8.boxplot(
+                        covariate_data,
+                        labels=group_labels,
+                        patch_artist=True
+                    )
+
+                # Apply the same palette and styling as ax4
+                box_colors = get_palette_colors(palette, len(group_labels))
+
+                for i, box in enumerate(bp['boxes']):
+                    box.set_facecolor(box_colors[i % len(box_colors)])
+                    box.set_alpha(0.7)
+
+                ax8.set_title('Covariate Distribution by Group')
+                ax8.set_xlabel('Group')
+                ax8.set_ylabel('Covariate')
+                ax8.set_xticklabels(group_labels, rotation=45, ha='right')
+                ax8.grid(True, alpha=0.3, axis='y')
+
+                # Show the overall covariate mean as a reference
+                overall_mean = analysis_df['covariate'].mean()
+
+                if pd.notna(overall_mean):
+                    ax8.axhline(
+                        overall_mean,
+                        color='red',
+                        linestyle='--',
+                        linewidth=1,
+                        alpha=0.5,
+                        label=f'Overall mean ({overall_mean:.2f})'
+                    )
+                    ax8.legend(fontsize=8)
+
+            else:
+                ax8.text(
+                    0.5, 0.5,
+                    'Not enough covariate data per group',
+                    ha='center',
+                    va='center'
+                )
+                ax8.set_title('Covariate Distribution - Insufficient Data')
+
+        else:
+            # Try to use groups from results
+            groups_from_results = results.get('groups', [])
+
+            if groups_from_results:
+                ax8.text(
+                    0.5, 0.5,
+                    f"Groups: {', '.join(map(str, groups_from_results))}\n\n"
+                    'Covariate distribution unavailable',
+                    ha='center',
+                    va='center',
+                    fontsize=10
+                )
+                ax8.set_title('Covariate Distribution - Not Available')
+            else:
+                ax8.text(
+                    0.5, 0.5,
+                    'Group or covariate column not found',
+                    ha='center',
+                    va='center'
+                )
+                ax8.set_title('Covariate Distribution - Not Available')
+
+        # 9. Leverage
+        ax9 = axes[4, 0]
+
+        try:
+            from statsmodels.stats.outliers_influence import OLSInfluence
+
+            influence = OLSInfluence(model)
+
+            leverage = influence.hat_matrix_diag
+
+            n = len(leverage)
+            p = len(model.params)
+
+            leverage_threshold = 2 * p / n
+
+            ax9.scatter(
+                range(n),
+                leverage,
+                alpha=0.6,
+                s=30
+            )
+
+            ax9.axhline(
+                leverage_threshold,
+                color='red',
+                linestyle='--',
+                label=f'2p/n = {leverage_threshold:.3f}'
+            )
+
+            ax9.set_title('Leverage by Observation')
+            ax9.set_xlabel('Observation Index')
+            ax9.set_ylabel('Leverage')
+            ax9.legend()
+            ax9.grid(True, alpha=0.3)
+
+        except Exception as e:
+
+            ax9.text(
+                0.5, 0.5,
+                f'Leverage unavailable: {e}',
+                ha='center',
+                va='center'
+            )
+
+        # 10. Group-specific residual variance
+        ax10 = axes[4, 1]
+
+        if (
+            analysis_df is not None
+            and 'group' in analysis_df.columns
+            and len(analysis_df) > 0
+            and len(resid) == len(analysis_df)
+        ):
+            # Preserve the same group order used in ax8
+            groups = analysis_df['group'].dropna().unique()
+
+            residual_data = []
+            group_labels = []
+
+            for g in groups:
+                mask = analysis_df['group'] == g
+                values = np.asarray(resid)[mask.to_numpy()]
+                values = values[np.isfinite(values)]
+
+                if len(values) > 0:
+                    residual_data.append(values)
+                    group_labels.append(str(g))
+
+            if residual_data:
+                try:
+                    bp = ax10.boxplot(
+                        residual_data,
+                        tick_labels=group_labels,
+                        patch_artist=True
+                    )
+                except TypeError:
+                    bp = ax10.boxplot(
+                        residual_data,
+                        labels=group_labels,
+                        patch_artist=True
+                    )
+
+                # Match ax8 colors
+                box_colors = get_palette_colors(palette, len(group_labels))
+
+                for i, box in enumerate(bp['boxes']):
+                    box.set_facecolor(box_colors[i % len(box_colors)])
+                    box.set_alpha(0.7)
+
+                ax10.axhline(
+                    0,
+                    color='red',
+                    linestyle='--',
+                    linewidth=1,
+                    alpha=0.5
+                )
+
+                ax10.set_title('Residual Distribution by Group')
+                ax10.set_xlabel('Group')
+                ax10.set_ylabel('Residuals')
+                ax10.set_xticklabels(
+                    group_labels,
+                    rotation=45,
+                    ha='right'
+                )
+                ax10.grid(True, alpha=0.3, axis='y')
+
+            else:
+                ax10.text(
+                    0.5, 0.5,
+                    'Not enough residual data per group',
+                    ha='center',
+                    va='center'
+                )
+                ax10.set_title('Residual Variance - Insufficient Data')
+
+        else:
+            ax10.text(
+                0.5, 0.5,
+                'Residuals or group information unavailable',
+                ha='center',
+                va='center'
+            )
+            ax10.set_title('Residual Variance - Not Available')
+  
         # Get effect sizes from results
         effect_size = results.get('effect_size', {})
         ancova = results.get('ancova', {})
@@ -7285,7 +7770,11 @@ class ANCOVAAnalyzer:
             'assumptions': {},
             'model_diagnostics': {}
         }
-        
+
+        # Preserve the exact observations used to fit the model.
+        # Required by the diagnostic plotting method.
+        results['_analysis_df'] = analysis_df.copy()
+
         # 1. Descriptive statistics by group
         for g in groups:
             group_data = analysis_df[analysis_df['group'] == g]
@@ -7312,22 +7801,36 @@ class ANCOVAAnalyzer:
         }
         
         # 3. Test homogeneity of slopes
-        slopes_test = self.test_homogeneity_of_slopes(analysis_df)
+        slopes_test = self.test_homogeneity_of_slopes(analysis_df, alpha=alpha)
         results['homogeneity_slopes'] = slopes_test
         
         # Check if slopes are homogeneous
-        if 'slopes_homogeneous' in slopes_test and not slopes_test['slopes_homogeneous']:
+        slope_status = slopes_test.get('status', 'inconclusive')
+
+        if slope_status == 'different':
             results['assumptions']['homogeneous_slopes'] = False
-            results['assumptions']['warning'] = "Slopes are not homogeneous - consider using ANCOVA with interaction"
+            results['assumptions']['slope_interpretation'] = (
+                'Evidence of different slopes. Use the interaction model.'
+            )
+
+        elif slope_status == 'no_detected_difference':
+            results['assumptions']['homogeneous_slopes'] = None
+            results['assumptions']['slope_interpretation'] = (
+                'No slope difference detected, but equivalence is not established.'
+            )
+
         else:
-            results['assumptions']['homogeneous_slopes'] = True
+            results['assumptions']['homogeneous_slopes'] = None
+            results['assumptions']['slope_interpretation'] = (
+                'Slope homogeneity could not be assessed reliably.'
+            )
         
         # 4. Run ANCOVA
         try:
             import statsmodels.api as sm
             from statsmodels.formula.api import ols
             
-            if slopes_test.get('slopes_homogeneous', True):
+            if slope_status == 'no_detected_difference':
                 # Standard ANCOVA: response ~ group + covariate
                 model = ols('response ~ C(group) + covariate', data=analysis_df).fit()
                 anova_table = sm.stats.anova_lm(model, typ=2)
@@ -7426,40 +7929,80 @@ class ANCOVAAnalyzer:
                 }
                 
             else:
-                # ANCOVA with interaction (slopes differ)
-                model = ols('response ~ C(group) + covariate + C(group):covariate', data=analysis_df).fit()
+                # ANCOVA with group-by-covariate interaction.
+                # Group differences are conditional on covariate value.
+
+                model = ols(
+                    'response ~ C(group) * covariate',
+                    data=analysis_df
+                ).fit()
+
                 anova_table = sm.stats.anova_lm(model, typ=2)
-                
+
+                interaction_row = anova_table.loc[
+                    'C(group):covariate'
+                ]
+
+                group_row = anova_table.loc['C(group)']
+                covariate_row = anova_table.loc['covariate']
+
                 results['ancova'] = {
-                    'model_type': 'ANCOVA with interaction (slopes differ by group)',
-                    'note': 'Slopes are not homogeneous - interaction term included',
+                    'model_type': 'ANCOVA with group-by-covariate interaction',
+
+                    'note': (
+                        'Group differences depend on the covariate value. '
+                        'The group effect must be interpreted conditionally.'
+                    ),
+
                     'group_effect': {
-                        'F_statistic': anova_table.loc['C(group)', 'F'],
-                        'p_value': anova_table.loc['C(group)', 'PR(>F)'],
-                        'df': anova_table.loc['C(group)', 'df'],
-                        'df_residual': anova_table.loc['Residual', 'df'],
-                        'significant': anova_table.loc['C(group)', 'PR(>F)'] < alpha
+                        'F_statistic': float(group_row['F']),
+                        'p_value': float(group_row['PR(>F)']),
+                        'df': float(group_row['df']),
+                        'df_residual': float(
+                            anova_table.loc['Residual', 'df']
+                        ),
+                        'significant': bool(
+                            group_row['PR(>F)'] < alpha
+                        ),
+                        'interpretation': (
+                            'The group-related model terms require conditional '
+                            'interpretation because the model includes an interaction.'
+                        )
                     },
+
                     'covariate_effect': {
-                        'F_statistic': anova_table.loc['covariate', 'F'],
-                        'p_value': anova_table.loc['covariate', 'PR(>F)'],
-                        'df': anova_table.loc['covariate', 'df'],
-                        'significant': anova_table.loc['covariate', 'PR(>F)'] < alpha
+                        'F_statistic': float(covariate_row['F']),
+                        'p_value': float(covariate_row['PR(>F)']),
+                        'df': float(covariate_row['df']),
+                        'significant': bool(
+                            covariate_row['PR(>F)'] < alpha
+                        )
                     },
+
                     'interaction_effect': {
-                        'F_statistic': anova_table.loc['C(group):covariate', 'F'],
-                        'p_value': anova_table.loc['C(group):covariate', 'PR(>F)'],
-                        'df': anova_table.loc['C(group):covariate', 'df'],
-                        'significant': anova_table.loc['C(group):covariate', 'PR(>F)'] < alpha,
-                        'interpretation': 'Slopes differ significantly between groups'
+                        'F_statistic': float(interaction_row['F']),
+                        'p_value': float(interaction_row['PR(>F)']),
+                        'df': float(interaction_row['df']),
+                        'significant': bool(
+                            interaction_row['PR(>F)'] < alpha
+                        ),
+                        'interpretation': (
+                            'Evidence that the covariate-response slopes '
+                            'differ between groups.'
+                            if interaction_row['PR(>F)'] < alpha
+                            else
+                            'Insufficient evidence of different slopes; '
+                            'this does not establish that the slopes are equivalent.'
+                        )
                     },
-                    'r_squared': model.rsquared,
-                    'adj_r_squared': model.rsquared_adj
+
+                    'r_squared': float(model.rsquared),
+                    'adj_r_squared': float(model.rsquared_adj)
                 }
             
             # 5. Calculate adjusted means
             if model is not None:
-                adjusted_means = self.calculate_adjusted_means(model, analysis_df)
+                adjusted_means = self.calculate_adjusted_means(model, analysis_df, alpha=alpha)
                 results['adjusted_means'] = adjusted_means
             
             # 6. Post-hoc comparisons on adjusted means
@@ -7525,6 +8068,25 @@ class ANCOVAAnalyzer:
                     }
                 except Exception as e:
                     pass
+                # Confidence intervals for model coefficients.
+                try:
+                    ci = model.conf_int(alpha=alpha)
+
+                    results['coefficient_confidence_intervals'] = {
+                        str(param): {
+                            'lower': float(ci.loc[param, 0]),
+                            'upper': float(ci.loc[param, 1]),
+                            'estimate': float(model.params[param]),
+                            'se': float(model.bse[param]),
+                            'p_value': float(model.pvalues[param])
+                        }
+                        for param in model.params.index
+                    }
+
+                except Exception as e:
+                    results['coefficient_confidence_intervals'] = {
+                        'error': str(e)
+                    }
                 
         except Exception as e:
             results['model_diagnostics'] = {'error': str(e)}
@@ -7534,147 +8096,209 @@ class ANCOVAAnalyzer:
         
         return results
     
-    def calculate_adjusted_means(self, model, analysis_df):
+    def calculate_adjusted_means(self, model, analysis_df, covariate_value=None, alpha=0.05):
         """
-        Calculate adjusted (least squares) means for each group
-        at the grand mean of the covariate with standard errors
+        Calculate estimated marginal means for each group at a common
+        covariate value.
+
+        Uses the fitted model's design matrix and full coefficient
+        covariance matrix, so it supports both parallel-slope and
+        interaction models.
         """
-        try:           
-            # Get the grand mean of the covariate
-            grand_mean_covariate = analysis_df['covariate'].mean()
-            
-            # Get group-specific intercepts and covariate coefficient
-            groups = analysis_df['group'].unique()
+        try:
+            from patsy import build_design_matrices
+            from scipy import stats
+
+            if covariate_value is None:
+                covariate_value = float(
+                    analysis_df['covariate'].mean()
+                )
+
+            groups = list(analysis_df['group'].dropna().unique())
+
+            design_info = model.model.data.design_info
+            beta = model.params.to_numpy()
+            covariance = model.cov_params().to_numpy()
+
+            df_resid = float(model.df_resid)
+
+            if df_resid <= 0:
+                return {'error': 'Model has no residual degrees of freedom'}
+
+            critical_t = stats.t.ppf(1 - alpha / 2, df_resid)
+
             adjusted_means = {}
-            
-            # Get model parameters
-            params = model.params
-            cov_matrix = model.cov_params()
-            
-            # Extract covariate coefficient
-            covariate_name = 'covariate'
-            if covariate_name in params.index:
-                covariate_coef = params[covariate_name]
-                covariate_se = np.sqrt(cov_matrix.loc[covariate_name, covariate_name])
-            else:
-                covariate_coef = 0
-                covariate_se = 0
-            
-            # Calculate adjusted means for each group
+
             for group in groups:
-                # Get group-specific intercept
-                group_term = f'C(group)[T.{group}]' if group != groups[0] else 'Intercept'
-                
-                if group == groups[0]:
-                    intercept = params['Intercept']
-                    intercept_se = np.sqrt(cov_matrix.loc['Intercept', 'Intercept'])
-                elif group_term in params.index:
-                    intercept = params['Intercept'] + params[group_term]
-                    # Standard error of intercept + group effect
-                    var_sum = (cov_matrix.loc['Intercept', 'Intercept'] + 
-                              cov_matrix.loc[group_term, group_term] +
-                              2 * cov_matrix.loc['Intercept', group_term] if group_term in cov_matrix.columns else 0)
-                    intercept_se = np.sqrt(var_sum) if var_sum > 0 else 0
-                else:
-                    # Fallback: use group mean
-                    group_data = analysis_df[analysis_df['group'] == group]
-                    intercept = group_data['response'].mean() - covariate_coef * group_data['covariate'].mean()
-                    intercept_se = group_data['response'].std() / np.sqrt(len(group_data))
-                
-                # Calculate adjusted mean at grand mean covariate
-                adjusted_mean = intercept + covariate_coef * grand_mean_covariate
-                
-                # Calculate standard error of adjusted mean
-                # SE = sqrt(Var(intercept) + (grand_mean_covariate)^2 * Var(slope) + 2*grand_mean_covariate*Cov(intercept,slope))
-                var_adj = intercept_se**2 + (grand_mean_covariate**2) * (covariate_se**2)
-                if group != groups[0] and group_term in cov_matrix.columns:
-                    var_adj += 2 * grand_mean_covariate * cov_matrix.loc['Intercept', covariate_name]
-                se_adj = np.sqrt(var_adj) if var_adj > 0 else 0
-                
-                adjusted_means[group] = {
+
+                new_data = pd.DataFrame({
+                    'group': [group],
+                    'covariate': [covariate_value]
+                })
+
+                X_new = build_design_matrices(
+                    [design_info],
+                    new_data,
+                    return_type='dataframe'
+                )[0]
+
+                x = X_new.iloc[0].to_numpy()
+
+                adjusted_mean = float(x @ beta)
+
+                variance = float(x @ covariance @ x.T)
+                se = np.sqrt(max(variance, 0.0))
+
+                lower_ci = adjusted_mean - critical_t * se
+                upper_ci = adjusted_mean + critical_t * se
+
+                group_data = analysis_df[
+                    analysis_df['group'] == group
+                ]
+
+                adjusted_means[str(group)] = {
                     'adjusted_mean': adjusted_mean,
-                    'se': se_adj,
-                    'n': len(analysis_df[analysis_df['group'] == group]),
-                    'covariate_grand_mean': grand_mean_covariate,
-                    'intercept': intercept,
-                    'slope': covariate_coef
+                    'se': float(se),
+                    'lower_ci': float(lower_ci),
+                    'upper_ci': float(upper_ci),
+                    'confidence_level': 1 - alpha,
+                    'n': int(len(group_data)),
+                    'covariate_value': float(covariate_value)
                 }
-            
+
             return adjusted_means
-            
+
         except Exception as e:
             print(f"Error calculating adjusted means: {e}")
             traceback.print_exc()
             return {'error': str(e)}
     
-    def run_posthoc_on_adjusted_means(self, analysis_df, model, alpha=0.05):
-        """Run post-hoc comparisons on adjusted means"""
+    def run_posthoc_on_adjusted_means(
+        self, analysis_df, model, alpha=0.05, covariate_value=None):
+        """
+        Pairwise comparisons of estimated marginal means (EMMs).
+
+        Comparisons are made at a common covariate value using the
+        fitted model design matrix and full coefficient covariance matrix.
+
+        Holm correction is applied to the pairwise p-values.
+        Confidence intervals are Bonferroni simultaneous intervals.
+        """
         try:
-            from statsmodels.stats.multicomp import pairwise_tukeyhsd
-            
-            # Get fitted values (adjusted means for each observation)
-            fitted_values = model.fittedvalues
-            
-            # Create a dataframe with group and fitted values
-            posthoc_df = pd.DataFrame({
-                'group': analysis_df['group'],
-                'adjusted_value': fitted_values
-            })
-            
-            # Ensure we have enough data for post-hoc
-            group_counts = posthoc_df.groupby('group').size()
-            if any(group_counts < 2):
-                return {
-                    'error': f'Insufficient group sizes for post-hoc: {group_counts.to_dict()}'
-                }
-            
-            # Run Tukey HSD on adjusted values
-            tukey_result = pairwise_tukeyhsd(
-                endog=posthoc_df['adjusted_value'],
-                groups=posthoc_df['group'],
-                alpha=alpha
+            from patsy import build_design_matrices
+            from scipy import stats
+            from itertools import combinations
+            from statsmodels.stats.multitest import multipletests
+
+            groups = list(analysis_df['group'].dropna().unique())
+
+            if len(groups) < 2:
+                return {'error': 'At least two groups are required'}
+
+            if covariate_value is None:
+                covariate_value = float(analysis_df['covariate'].mean())
+
+            design_info = model.model.data.design_info
+            beta = model.params.to_numpy()
+            covariance = model.cov_params().to_numpy()
+
+            # Construct one design vector per group at the common
+            # covariate value.
+            design_vectors = {}
+
+            for group in groups:
+                new_data = pd.DataFrame({
+                    'group': [group],
+                    'covariate': [covariate_value]
+                })
+
+                X_new = build_design_matrices(
+                    [design_info], new_data, return_type='dataframe'
+                )[0]
+
+                design_vectors[group] = X_new.iloc[0].to_numpy()
+
+            pairs = []
+            raw_p_values = []
+
+            df_resid = float(model.df_resid)
+            if df_resid <= 0:
+                return {'error': 'Model has no residual degrees of freedom'}
+
+            for group1, group2 in combinations(groups, 2):
+
+                # Difference between the two adjusted means.
+                contrast = (
+                    design_vectors[group1] -
+                    design_vectors[group2]
+                )
+
+                difference = float(contrast @ beta)
+
+                variance = float(
+                    contrast @ covariance @ contrast.T
+                )
+                se = np.sqrt(max(variance, 0.0))
+
+                if se <= 0:
+                    continue
+
+                t_stat = difference / se
+                p_value = float(
+                    2 * stats.t.sf(abs(t_stat), df_resid)
+                )
+
+                pairs.append({
+                    'group1': str(group1),
+                    'group2': str(group2),
+                    'difference': difference,
+                    'se': float(se),
+                    't_statistic': float(t_stat),
+                    'p_value': p_value,
+                    'df': df_resid
+                })
+
+                raw_p_values.append(p_value)
+
+            if not pairs:
+                return {'error': 'No valid pairwise contrasts could be calculated'}
+
+            # Holm adjustment for pairwise p-values.
+            reject, adjusted_p, _, _ = multipletests(
+                raw_p_values,
+                alpha=alpha,
+                method='holm'
             )
-            
-            # Extract results
-            tukey_pairs = []
-            if hasattr(tukey_result, 'summary_frame'):
-                summary_df = tukey_result.summary_frame()
-                for idx, row in summary_df.iterrows():
-                    tukey_pairs.append({
-                        'group1': str(row['group1']),
-                        'group2': str(row['group2']),
-                        'meandiff': float(row['meandiff']),
-                        'p_value': float(row['p-adj']),
-                        'lower_ci': float(row['lower']),
-                        'upper_ci': float(row['upper']),
-                        'significant': bool(row['reject'])
-                    })
-            else:
-                # Fallback for older version
-                import warnings
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    summary = tukey_result.summary()
-                    for line in str(summary).split('\n')[3:-2]:
-                        parts = line.split()
-                        if len(parts) >= 6:
-                            tukey_pairs.append({
-                                'group1': parts[0],
-                                'group2': parts[1],
-                                'meandiff': float(parts[2]),
-                                'p_value': float(parts[3]),
-                                'lower_ci': float(parts[4]),
-                                'upper_ci': float(parts[5]),
-                                'significant': bool(float(parts[3]) < alpha)
-                            })
-            
+
+            # Bonferroni simultaneous confidence intervals.
+            n_comparisons = len(pairs)
+            critical_t = stats.t.ppf(
+                1 - alpha / (2 * n_comparisons),
+                df_resid
+            )
+
+            for i, pair in enumerate(pairs):
+                pair['p_adjusted'] = float(adjusted_p[i])
+                pair['significant'] = bool(reject[i])
+
+                margin = critical_t * pair['se']
+
+                pair['lower_ci'] = pair['difference'] - margin
+                pair['upper_ci'] = pair['difference'] + margin
+                pair['confidence_level'] = 1 - alpha
+
             return {
-                'test_type': 'Tukey HSD on adjusted means',
-                'pairs': tukey_pairs,
+                'test_type': 'Pairwise estimated marginal means',
+                'method': 'Model-based linear contrasts',
+                'p_adjustment': 'Holm',
+                'confidence_interval_adjustment': 'Bonferroni',
+                'covariate_value': float(covariate_value),
                 'alpha': alpha,
-                'n_significant': sum(1 for p in tukey_pairs if p.get('significant', False))
+                'pairs': pairs,
+                'n_comparisons': len(pairs),
+                'n_significant': sum(p['significant'] for p in pairs)
             }
-            
+
         except Exception as e:
             return {'error': str(e)}
     
@@ -7797,7 +8421,7 @@ class ANCOVAAnalyzer:
             for group, stats in adj_means.items():
                 if isinstance(stats, dict) and 'adjusted_mean' in stats:
                     recommendations.append(f"  {group}: {stats['adjusted_mean']:.3f} ± {stats['se']:.3f} (n={stats['n']})")
-            recommendations.append(f"  Covariate evaluated at grand mean: {adj_means.get(list(adj_means.keys())[0], {}).get('covariate_grand_mean', 0):.3f}")
+            recommendations.append(f"  Covariate evaluated at grand mean: {adj_means.get(list(adj_means.keys())[0], {}).get('covariate_value', 0):.3f}")
             recommendations.append("")
         
         # Post-hoc
@@ -8084,7 +8708,7 @@ class ANCOVAAnalyzer:
                 # Get the grand mean from the first group
                 first_group = list(adj_means.keys())[0] if adj_means else None
                 if first_group and isinstance(adj_means[first_group], dict):
-                    output.append(f"\nCovariate evaluated at grand mean: {adj_means[first_group].get('covariate_grand_mean', 0):.3f}")
+                    output.append(f"\nCovariate evaluated at grand mean: {adj_means[first_group].get('covariate_value', 0):.3f}")
             elif isinstance(adj_means, dict) and 'error' in adj_means:
                 output.append(f"  Adjusted means: {adj_means['error']}")
             else:
@@ -8105,7 +8729,11 @@ class ANCOVAAnalyzer:
                 if sig_pairs:
                     output.append("\n  Significant pairwise differences:")
                     for p in sig_pairs[:10]:
-                        output.append(f"    {p['group1']} vs {p['group2']}: diff={p['meandiff']:.3f}, p={p['p_value']:.4f}")
+                        output.append(f"{p['group1']} vs {p['group2']}: "
+                                      f"diff={p['difference']:.3f}, "
+                                      f"p_adjusted={p['p_adjusted']:.4f}, "
+                                      f"95% CI=[{p['lower_ci']:.3f}, {p['upper_ci']:.3f}]"
+                                      )
                     if len(sig_pairs) > 10:
                         output.append(f"    ... and {len(sig_pairs) - 10} more")
                 else:
