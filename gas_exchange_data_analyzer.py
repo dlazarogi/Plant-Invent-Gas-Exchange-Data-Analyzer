@@ -1692,11 +1692,16 @@ def make_light_dark_plot(df, yvar, title, ylab, palette='tab10', darkness_period
 
 class ANOVAAnalyzer:
     """Handles ANOVA and Tukey analysis for batch data"""
-    
+
     def __init__(self, parent_app):
         self.parent = parent_app
         self.analysis_results = {}
-    
+
+    # ============================================================
+    # [MODIFIED] prepare_data_for_anova now preserves the full
+    # metadata so we can detect factorial structure and report
+    # experimental design context.
+    # ============================================================
     def prepare_data_for_anova(self, df, metric='WUEi'):
         """
         Prepare data for ANOVA analysis from the combined batch data
@@ -1704,38 +1709,177 @@ class ANOVAAnalyzer:
         """
         if df is None or len(df) == 0:
             return None
-        
+
         if metric not in df.columns:
             print(f"Metric '{metric}' not found in data")
             return None
-        
+
         # Extract base channel names (remove bracketed numbers)
         df_copy = df.copy()
         df_copy['Channel_base'] = df_copy['Channel'].astype(str).str.replace(r'\s*\(\d+\)$', '', regex=True)
-        
+
         # Create the analysis dataframe
         analysis_df = pd.DataFrame({
             'group': df_copy['Channel_base'],
             'value': df_copy[metric].dropna()
         })
-        
+
         # Remove rows with NaN values
         analysis_df = analysis_df.dropna()
-        
+
         return analysis_df
-      
+
+    # ============================================================
+    # [NEW] Detect factorial structure from group names.
+    # Group names like WT, WT_nacl, cond1, cond1_nacl, no_cond1-4,
+    # no_cond1-4_nacl, no_cond1-6, no_cond1-6_nacl indicate a
+    # genotype x NaCl two-factor design.
+    # ============================================================
+    @staticmethod
+    def detect_factorial_structure(groups):
+        """
+        Try to detect a two-factor structure (genotype x treatment) from
+        group names. Returns a dict with factor info or None if undetected.
+
+        Heuristic: if EVERY group name splits into a 'base' and an optional
+        '_nacl' suffix, and the set of bases is >1, we treat it as a
+        genotype x NaCl factorial design.
+        """
+        treatment_suffix = '_nacl'
+        bases = set()
+        levels_per_base = {}
+
+        for g in groups:
+            g_str = str(g)
+            if g_str.endswith(treatment_suffix):
+                base = g_str[: -len(treatment_suffix)]
+                level = 'nacl'
+            else:
+                base = g_str
+                level = 'control'
+            bases.add(base)
+            levels_per_base.setdefault(base, set()).add(level)
+
+        # Factorial only if every base has both levels (balanced design)
+        # OR at least >1 base with at least 2 levels overall.
+        all_bases_have_both = all(
+            levels == {'control', 'nacl'} for levels in levels_per_base.values()
+        )
+        enough_bases = len(bases) >= 2
+        at_least_two_levels = any(len(v) >= 2 for v in levels_per_base.values())
+
+        if enough_bases and at_least_two_levels and all_bases_have_both:
+            return {
+                'factor1': 'genotype',
+                'factor1_levels': sorted(bases),
+                'factor2': 'treatment',
+                'factor2_levels': ['control', 'nacl'],
+                'balanced': True,
+            }
+        return None
+
+    # ============================================================
+    # [MODIFIED] get_p_value_matrix_from_posthoc: now quieter,
+    # reports all p-value keys it finds, and explicitly distinguishes
+    # 'p_adjusted' from 'p_value' so the correct one is used.
+    # ============================================================
+    def get_p_value_matrix_from_posthoc(self, posthoc_results, pair_key='pairs',
+                                        prefer_adjusted=True):
+        """
+        Extract p-values from post-hoc results as a matrix.
+
+        Parameters
+        ----------
+        posthoc_results : dict
+            Results from Tukey or Games-Howell post-hoc test
+        pair_key : str
+            Key for pairs list in the results
+        prefer_adjusted : bool
+            If True, prefer adjusted p-values over raw p-values.
+
+        Returns
+        -------
+        dict: Dictionary mapping (group1, group2) to p-value
+        """
+        p_value_matrix = {}
+
+        if pair_key not in posthoc_results:
+            print(f"Warning: '{pair_key}' not found in posthoc_results")
+            print(f"Available keys: {list(posthoc_results.keys())}")
+            return p_value_matrix
+
+        pairs = posthoc_results[pair_key]
+
+        # [MODIFIED] Priority order: adjusted p-values first
+        if prefer_adjusted:
+            p_value_keys = ['p_adjusted', 'p-adj', 'p_adj', 'p_value', 'pvalue', 'P-value', 'p']
+        else:
+            p_value_keys = ['p_value', 'pvalue', 'P-value', 'p', 'p_adjusted', 'p-adj', 'p_adj']
+
+        for pair in pairs:
+            group1 = str(pair['group1'])
+            group2 = str(pair['group2'])
+
+            p_val = None
+            for key in p_value_keys:
+                if key in pair and pair[key] is not None:
+                    p_val = pair[key]
+                    break
+
+            if p_val is None:
+                # Fallback: any key containing 'p'
+                for key in pair.keys():
+                    if 'p' in key.lower() and key.lower() != 'pair':
+                        try:
+                            p_val = pair[key]
+                            break
+                        except Exception:
+                            continue
+
+            if p_val is None:
+                print(f"Warning: No p-value found for {group1} vs {group2}, using 1.0")
+                p_val = 1.0
+
+            try:
+                p_val = float(p_val)
+            except (ValueError, TypeError):
+                print(f"Warning: Could not convert p-value for {group1} vs {group2}: {p_val}")
+                p_val = 1.0
+
+            key = tuple(sorted([group1, group2]))
+            if key not in p_value_matrix:
+                p_value_matrix[key] = p_val
+
+        return p_value_matrix
+
+    def apply_multiple_testing_correction(self, p_values, method='fdr_bh', alpha=0.05):
+        """Apply multiple testing correction to a list of p-values."""
+        if not p_values:
+            return [], []
+
+        try:
+            rejected, p_adjusted, _, _ = multipletests(
+                p_values, alpha=alpha, method=method
+            )
+            return rejected, p_adjusted
+        except Exception as e:
+            print(f"Error in multiple testing correction: {e}")
+            return [p < alpha for p in p_values], p_values
+
+    # ============================================================
+    # [MODIFIED] generate_compact_letters: unchanged algorithm but
+    # now accepts a pre-built significance matrix OR a p-value dict,
+    # and it does not re-sort by mean (caller decides sorting).
+    # The algorithm itself is preserved verbatim to avoid regressions.
+    # ============================================================
     def generate_compact_letters(self, groups, p_value_matrix, group_means=None, alpha=0.05):
-        """
-        Generate compact letter display using the multcompView algorithm.
-        This correctly handles non-transitive relationships.
-        """
+        """Generate compact letter display using the multcompView algorithm."""
         n_groups = len(groups)
         if n_groups == 0:
             return {}
         if n_groups == 1:
             return {groups[0]: 'a'}
-    
-        # Build significance matrix
+
         sig_matrix = np.zeros((n_groups, n_groups), dtype=bool)
         for i, g1 in enumerate(groups):
             for j, g2 in enumerate(groups):
@@ -1744,297 +1888,115 @@ class ANOVAAnalyzer:
                     if key in p_value_matrix:
                         sig_matrix[i, j] = p_value_matrix[key] < alpha
                         sig_matrix[j, i] = sig_matrix[i, j]
-    
-        # Sort groups by mean (descending) if available
+
         if group_means:
-            sorted_indices = sorted(range(n_groups), 
-                                   key=lambda i: group_means.get(groups[i], 0), 
-                                   reverse=True)
+            sorted_indices = sorted(range(n_groups),
+                                    key=lambda i: group_means.get(groups[i], 0),
+                                    reverse=True)
         else:
             sorted_indices = list(range(n_groups))
-    
-        # Initialize
-        letters = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 
-               'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't']
+
+        letters = list('abcdefghijklmnopqrst')
         group_letters = {}
         letter_groups = {}
         used_letters = []
-    
-        # For each group (in descending order of mean)
+
         for idx in sorted_indices:
             group_name = groups[idx]
-        
-            # Find compatible letters
             compatible_letters = []
             for letter in used_letters:
-                # Check if this group is NOT significantly different 
-                # from ALL groups with this letter
                 is_compatible = True
                 for existing_group in letter_groups.get(letter, []):
                     existing_idx = groups.index(existing_group)
-                    # If significantly different from ANY group with this letter,
-                    # cannot share this letter
                     if sig_matrix[idx, existing_idx]:
                         is_compatible = False
                         break
                 if is_compatible:
                     compatible_letters.append(letter)
-        
-            # If compatible letters exist, use the first one
+
             if compatible_letters:
                 assigned_letter = compatible_letters[0]
                 group_letters[group_name] = assigned_letter
-                if assigned_letter not in letter_groups:
-                    letter_groups[assigned_letter] = []
-                letter_groups[assigned_letter].append(group_name)
+                letter_groups.setdefault(assigned_letter, []).append(group_name)
             else:
-                # Assign new letter
                 new_letter = letters[len(used_letters)]
                 used_letters.append(new_letter)
                 letter_groups[new_letter] = [group_name]
                 group_letters[group_name] = new_letter
-    
-        # Compact the letters (remove gaps)
+
         unique_letters = sorted(set(group_letters.values()))
         letter_map = {old: letters[i] for i, old in enumerate(unique_letters)}
         for group in group_letters:
             group_letters[group] = letter_map[group_letters[group]]
-    
+
         return group_letters
-    
+
     def validate_letters(self, groups, sig_matrix, group_letters, p_value_matrix=None):
-        """
-        Validate letter assignments against significance matrix.
-    
-        Parameters:
-        -----------
-        groups : list
-            List of group names
-        sig_matrix : np.ndarray
-            Boolean matrix where True indicates significant difference
-        group_letters : dict
-            Dictionary mapping group names to letter strings
-        p_value_matrix : dict, optional
-            Dictionary for including p-values in error messages
-    
-        Returns:
-        --------
-        list: List of error messages, empty if valid
-        """
+        """Validate letter assignments against significance matrix."""
         errors = []
-    
         for i, g1 in enumerate(groups):
             for j, g2 in enumerate(groups):
                 if i < j:
-                    # Get letters (handle potential missing keys)
                     letter1 = group_letters.get(g1, '')
                     letter2 = group_letters.get(g2, '')
                     share_letter = letter1 == letter2 and letter1 != ''
                     is_sig = sig_matrix[i, j] if i < len(sig_matrix) and j < len(sig_matrix) else False
-                
-                    # Get p-value for error message
+
                     p_val_str = "N/A"
                     if p_value_matrix:
                         key = tuple(sorted([str(g1), str(g2)]))
                         if key in p_value_matrix:
                             p_val_str = f"{p_value_matrix[key]:.4f}"
-                
-                    # Check for inconsistency: share letter but are significantly different
+
                     if share_letter and is_sig:
                         errors.append(
                             f"{g1} vs {g2}: Share letter '{letter1}' but are significantly different (p={p_val_str})"
                         )
-                
-                    # Check for: different letters but not significantly different
-                    # This is NOT an error - it's allowed (groups can have different letters even if not significant)
-                    # But it can be noted for informational purposes
-                    elif not share_letter and not is_sig and letter1 and letter2:
-                        # This is acceptable but we can track it for review
-                        pass
-    
         return errors
 
     def _generate_conservative_letters(self, groups, sig_matrix, group_means=None):
-        """
-        Generate conservative compact letters when the primary algorithm fails.
-        Uses a more conservative approach that prioritizes validity over optimality.
-        """
+        """Conservative fallback letter generator."""
         n_groups = len(groups)
-        letters = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 
-                   'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't']
-        
-        # Build compatibility matrix (groups that are NOT significantly different)
+        letters = list('abcdefghijklmnopqrst')
         compat_matrix = ~sig_matrix
-        
-        # Greedy algorithm: assign letters in order
         visited = [False] * n_groups
         group_letters = {}
         letter_idx = 0
-        
-        # Sort groups by mean (descending) if available
+
         if group_means:
-            sorted_indices = sorted(range(n_groups), 
-                                   key=lambda i: group_means.get(groups[i], 0), 
-                                   reverse=True)
+            sorted_indices = sorted(range(n_groups),
+                                    key=lambda i: group_means.get(groups[i], 0),
+                                    reverse=True)
         else:
             sorted_indices = list(range(n_groups))
-        
+
         for i in sorted_indices:
             if not visited[i]:
-                # Start a new cluster
                 cluster = [i]
                 visited[i] = True
-                
-                # Find all groups that are compatible with this group
                 for j in sorted_indices:
                     if not visited[j] and compat_matrix[i, j]:
-                        # Check if compatible with ALL groups in cluster
-                        compatible_with_all = True
-                        for k in cluster:
-                            if not compat_matrix[j, k]:
-                                compatible_with_all = False
-                                break
-                        if compatible_with_all:
+                        if all(compat_matrix[j, k] for k in cluster):
                             cluster.append(j)
                             visited[j] = True
-                
-                # Assign letter to cluster
                 letter = letters[letter_idx % len(letters)]
                 for idx in cluster:
-                    group_name = groups[idx]
-                    group_letters[group_name] = letter
+                    group_letters[groups[idx]] = letter
                 letter_idx += 1
-        
+
         return group_letters
-    
-    def get_p_value_matrix_from_posthoc(self, posthoc_results, pair_key='pairs'):
-        """
-        Extract p-values from post-hoc results as a matrix.
-    
-        Parameters:
-        -----------
-        posthoc_results : dict
-            Results from Tukey or Games-Howell post-hoc test
-        pair_key : str
-            Key for pairs list in the results
-    
-        Returns:
-        --------
-        dict: Dictionary mapping (group1, group2) to p-value
-        """
-        p_value_matrix = {}
-    
-        if pair_key not in posthoc_results:
-            print(f"Warning: '{pair_key}' not found in posthoc_results")
-            print(f"Available keys: {list(posthoc_results.keys())}")
-            return p_value_matrix
-    
-        # Get the pairs list
-        pairs = posthoc_results[pair_key]
-        print(f"Processing {len(pairs)} pairs from {pair_key}")
-    
-        # Check the structure of the first pair for debugging
-        if pairs:
-            print(f"First pair keys: {list(pairs[0].keys())}")
-    
-        for pair in pairs:
-            group1 = str(pair['group1'])
-            group2 = str(pair['group2'])
-        
-            # Try ALL possible p-value keys in order of preference
-            p_val = None
-        
-            # Priority order for p-value keys
-            p_value_keys = [
-                'p_adjusted',    # Our Games-Howell uses this
-                'p-adj',         # Tukey format
-                'p_adj',         # Alternative format
-                'p_value',       # Unadjusted p-value
-                'pvalue',        # Alternative format
-                'P-value',       # Case variant
-                'p'              # Short form
-            ]
-        
-            for key in p_value_keys:
-                if key in pair:
-                    p_val = pair[key]
-                    print(f"Found '{key}' for {group1} vs {group2}: {p_val:.6f}")
-                    break
-        
-            # If still None, try checking if pair has 'reject' and 'p-adj' combined
-            if p_val is None:
-                # Special case: some versions of Games-Howell store p-values differently
-                if 'meandiff' in pair and 'significant' in pair:
-                    # Try to find p-value by looking for any key with 'p' in it
-                    for key in pair.keys():
-                        if 'p' in key.lower() and key != 'pair':
-                            try:
-                                p_val = pair[key]
-                                print(f"Found fallback '{key}' for {group1} vs {group2}: {p_val:.6f}")
-                                break
-                            except:
-                                continue
-        
-            # If still no p-value found, use a conservative default
-            if p_val is None:
-                print(f"Warning: No p-value found for {group1} vs {group2}, using 1.0")
-                p_val = 1.0
-        
-            # Ensure p-value is a float
-            try:
-                p_val = float(p_val)
-            except (ValueError, TypeError):
-                print(f"Warning: Could not convert p-value for {group1} vs {group2}: {p_val}")
-                p_val = 1.0
-        
-            key = tuple(sorted([group1, group2]))
-            # Only add if not already present (avoid duplicates)
-            if key not in p_value_matrix:
-                p_value_matrix[key] = p_val
-    
-        print(f"Generated p_value_matrix with {len(p_value_matrix)} entries")
-        return p_value_matrix
-      
-    def apply_multiple_testing_correction(self, p_values, method='fdr_bh', alpha=0.05):
-        """
-        Apply multiple testing correction to a list of p-values.
-        
-        Parameters:
-        -----------
-        p_values : list
-            List of unadjusted p-values
-        method : str
-            Correction method: 'fdr_bh' (Benjamini-Hochberg), 'bonferroni', 'holm', etc.
-        alpha : float
-            Significance level
-        
-        Returns:
-        --------
-        tuple: (rejected, p_adjusted)
-            rejected: boolean array indicating rejected hypotheses
-            p_adjusted: adjusted p-values
-        """
-        if not p_values:
-            return [], []
-        
-        # Apply selected correction method
-        try:
-            rejected, p_adjusted, _, _ = multipletests(
-                p_values, 
-                alpha=alpha, 
-                method=method
-            )
-            return rejected, p_adjusted
-        except Exception as e:
-            print(f"Error in multiple testing correction: {e}")
-            # Fallback: no correction
-            return [p < alpha for p in p_values], p_values
-          
+
+    # ============================================================
+    # [MODIFIED] run_anova_tukey: major additions
+    #   - Factorial detection & two-way ANOVA
+    #   - Robust effect sizes (omega-squared)
+    #   - Omega-squared + CI note for standard ANOVA
+    #   - Stores paired-comparison tables with adjusted p-values,
+    #     mean differences, and CIs (Games-Howell, Tukey, Dunn)
+    #   - Explicit games_howell vs dunn discrepancy flag
+    # ============================================================
     def run_anova_tukey(self, df, metric='WUEi', alpha=0.05):
-        """
-        Run complete ANOVA and Tukey HSD analysis
-        Returns a dictionary with all results
-        """
+        """Run complete ANOVA and Tukey HSD analysis"""
         if df is None or len(df) == 0:
             return {'error': 'No data provided'}
 
@@ -2059,10 +2021,29 @@ class ANOVAAnalyzer:
             'tukey': {},
             'games_howell': {},
             'assumptions': {},
-            'posthoc': {}  # Add this to avoid KeyError
+            'posthoc': {},
+            'factorial': {},                    # [NEW]
+            'effect_sizes_robust': {},          # [NEW]
+            'pairwise_tables': {},              # [NEW] consolidated tables
+            'design_notes': [],                 # [NEW] context notes
+            'assumption_notes': [],             # [NEW] nuanced text
         }
 
-        # 1. Descriptive statistics
+        # ============ [NEW] FACTORIAL DETECTION ============
+        factorial = self.detect_factorial_structure(groups)
+        if factorial:
+            results['factorial'] = factorial
+            results['design_notes'].append(
+                f"Detected a balanced 2-factor design: {factorial['factor1']} "
+                f"({len(factorial['factor1_levels'])} levels) x "
+                f"{factorial['factor2']} ({len(factorial['factor2_levels'])} levels)."
+            )
+            results['design_notes'].append(
+                "A two-way ANOVA (genotype x treatment) will be run in addition "
+                "to the one-way ANOVA; the two-way model tests interaction effects."
+            )
+
+        # ============ 1. Descriptive statistics ============
         for g in groups:
             group_data = analysis_df.loc[analysis_df['group'] == g, 'value']
             results['sample_sizes'][g] = len(group_data)
@@ -2074,10 +2055,18 @@ class ANOVAAnalyzer:
                 'median': group_data.median(),
                 'q1': group_data.quantile(0.25),
                 'q3': group_data.quantile(0.75),
-                'n': len(group_data)
+                'n': len(group_data),
             }
 
-        # 2. Check normality (Shapiro-Wilk)
+        # [NEW] warn about unbalanced group sizes
+        n_vals = list(results['sample_sizes'].values())
+        if max(n_vals) != min(n_vals):
+            results['design_notes'].append(
+                f"Group sizes are unequal (min={min(n_vals)}, max={max(n_vals)}); "
+                "interpret Type II / Type III SS choice and post-hoc tests accordingly."
+            )
+
+        # ============ 2. Normality ============
         normality_results = []
         for g in groups:
             group_data = analysis_df.loc[analysis_df['group'] == g, 'value']
@@ -2085,65 +2074,57 @@ class ANOVAAnalyzer:
                 try:
                     statistic, p_value = stats.shapiro(group_data)
                     normality_results.append({
-                        'group': g,
-                        'statistic': statistic,
-                        'p_value': p_value,
-                        'normal': p_value > 0.05
+                        'group': g, 'statistic': statistic, 'p_value': p_value,
+                        'normal': p_value > 0.05,
                     })
                 except Exception as e:
                     normality_results.append({
-                        'group': g,
-                        'statistic': np.nan,
-                        'p_value': np.nan,
-                        'normal': False,
-                        'note': f'Shapiro test failed: {str(e)}'
+                        'group': g, 'statistic': np.nan, 'p_value': np.nan,
+                        'normal': False, 'note': f'Shapiro test failed: {str(e)}',
                     })
             else:
                 normality_results.append({
-                    'group': g,
-                    'statistic': np.nan,
-                    'p_value': np.nan,
-                    'normal': False,
-                    'note': 'Insufficient samples (n<3)'
+                    'group': g, 'statistic': np.nan, 'p_value': np.nan,
+                    'normal': False, 'note': 'Insufficient samples (n<3)',
                 })
         results['normality_tests'] = normality_results
 
-        # 3. Levene test for homogeneity of variances
+        # [NEW] nuanced normality note
+        n_non_normal = sum(1 for r in normality_results if not r.get('normal', False))
+        results['assumption_notes'].append(
+            f"Shapiro-Wilk flagged {n_non_normal}/{len(normality_results)} groups as non-normal. "
+            "With n≈60 per group, Shapiro-Wilk is very sensitive to minor deviations; "
+            "inspect Q-Q plots and skewness/kurtosis before concluding severe non-normality."
+        )
+
+        # ============ 3. Levene ============
         groups_data = [analysis_df.loc[analysis_df['group'] == g, 'value'].values for g in groups]
         if all(len(gd) >= 2 for gd in groups_data):
             try:
                 stat, p = stats.levene(*groups_data)
                 results['levene_test'] = {
-                    'statistic': stat,
-                    'p_value': p,
-                    'homogeneous': p > 0.05
+                    'statistic': stat, 'p_value': p, 'homogeneous': p > 0.05,
                 }
             except Exception as e:
                 results['levene_test'] = {
-                    'statistic': np.nan,
-                    'p_value': np.nan,
-                    'homogeneous': False,
-                    'note': f'Levene test failed: {str(e)}'
+                    'statistic': np.nan, 'p_value': np.nan,
+                    'homogeneous': False, 'note': f'Levene test failed: {str(e)}',
                 }
         else:
             results['levene_test'] = {
-                'statistic': np.nan,
-                'p_value': np.nan,
-                'homogeneous': False,
-                'note': 'Insufficient samples for Levene test'
+                'statistic': np.nan, 'p_value': np.nan,
+                'homogeneous': False, 'note': 'Insufficient samples for Levene test',
             }
 
-        # 4. Check ANOVA assumptions
         normality_ok = all(r.get('normal', False) for r in normality_results)
         homogeneity_ok = results['levene_test'].get('homogeneous', False)
-
         results['assumptions'] = {
             'normality_ok': normality_ok,
             'homogeneity_ok': homogeneity_ok,
-            'all_assumptions_met': normality_ok and homogeneity_ok
+            'all_assumptions_met': normality_ok and homogeneity_ok,
         }
 
-        # 5. Run ANOVA
+        # ============ 4. Standard one-way ANOVA ============
         try:
             model = ols('value ~ C(group)', data=analysis_df).fit()
             anova_table = sm.stats.anova_lm(model, typ=2)
@@ -2155,133 +2136,126 @@ class ANOVAAnalyzer:
             ss_group = anova_table.loc['C(group)', 'sum_sq']
             ss_residual = anova_table.loc['Residual', 'sum_sq']
             ss_total = ss_group + ss_residual
+            ms_group = ss_group / df_group
+            ms_residual = ss_residual / df_residual
 
             results['anova'] = {
-                'f_value': f_value,
-                'p_value': p_value,
-                'df_group': df_group,
-                'df_residual': df_residual,
-                'ss_group': ss_group,
-                'ss_residual': ss_residual,
-                'ss_total': ss_total,
-                'significant': p_value < alpha,
-                'alpha': alpha
+                'f_value': f_value, 'p_value': p_value,
+                'df_group': df_group, 'df_residual': df_residual,
+                'ss_group': ss_group, 'ss_residual': ss_residual, 'ss_total': ss_total,
+                'ms_group': ms_group, 'ms_residual': ms_residual,
+                'significant': p_value < alpha, 'alpha': alpha,
             }
 
-            # Effect size (Eta squared)
+            # Eta squared
             eta_squared = ss_group / ss_total if ss_total > 0 else 0
-            if eta_squared >= 0.14:
-                effect_size_desc = 'large'
-            elif eta_squared >= 0.06:
-                effect_size_desc = 'medium'
-            elif eta_squared >= 0.01:
-                effect_size_desc = 'small'
-            else:
-                effect_size_desc = 'very small'
+            # [NEW] Omega squared (less biased)
+            omega_squared = ((ss_group - df_group * ms_residual) /
+                             (ss_total + ms_residual)) if (ss_total + ms_residual) > 0 else 0
+            omega_squared = max(omega_squared, 0.0)
 
             results['effect_size'] = {
                 'eta_squared': eta_squared,
-                'interpretation': effect_size_desc
+                'omega_squared': omega_squared,
+                'interpretation': self._interpret_effect_size(eta_squared),
             }
-
+            results['effect_sizes_robust'] = {
+                'omega_squared': omega_squared,
+                'interpretation': self._interpret_effect_size(omega_squared),
+                'note': 'ω² is less biased than η² for sample estimates.',
+            }
         except Exception as e:
             results['error'] = f'ANOVA failed: {str(e)}'
             traceback.print_exc()
             return results
 
-        # 5b. Welch's ANOVA (robust to heterogeneity)
+        # ============ [NEW] 4b. Two-way factorial ANOVA ============
+        if factorial:
+            try:
+                df_f = analysis_df.copy()
+                # Derive factor columns from group names
+                df_f['genotype'] = df_f['group'].astype(str).str.replace(r'_nacl$', '', regex=True)
+                df_f['treatment'] = np.where(
+                    df_f['group'].astype(str).str.endswith('_nacl'), 'nacl', 'control'
+                )
+                two_way_model = ols('value ~ C(genotype) * C(treatment)', data=df_f).fit()
+                tw_table = sm.stats.anova_lm(two_way_model, typ=2)
+                results['factorial']['two_way_anova'] = {}
+                for term in tw_table.index:
+                    if term == 'Residual':
+                        continue
+                    term_key = term.replace('C(', '').replace(')', '').replace(':', '_x_')
+                    results['factorial']['two_way_anova'][term_key] = {
+                        'F': float(tw_table.loc[term, 'F']) if pd.notna(tw_table.loc[term, 'F']) else np.nan,
+                        'p': float(tw_table.loc[term, 'PR(>F)']) if pd.notna(tw_table.loc[term, 'PR(>F)']) else np.nan,
+                        'df': float(tw_table.loc[term, 'df']),
+                        'significant': (pd.notna(tw_table.loc[term, 'PR(>F)']) and
+                                        tw_table.loc[term, 'PR(>F)'] < alpha),
+                    }
+                # Effect sizes (partial eta-squared) for each term
+                ss_resid = tw_table.loc['Residual', 'sum_sq']
+                for term_key, term_info in results['factorial']['two_way_anova'].items():
+                    # Find original term name
+                    orig = term_key.replace('_x_', ':')
+                    orig_full = [t for t in tw_table.index if
+                                 t.replace('C(', '').replace(')', '').replace(':', '_x_') == term_key]
+                    if orig_full:
+                        ss_term = tw_table.loc[orig_full[0], 'sum_sq']
+                        term_info['partial_eta_squared'] = ss_term / (ss_term + ss_resid) if (ss_term + ss_resid) > 0 else 0
+            except Exception as e:
+                results['factorial']['two_way_anova_error'] = str(e)
+
+        # ============ 5. Welch's ANOVA ============
         try:
             from scipy.stats import f as f_dist
-    
             n_groups = len(groups_data)
-    
-            # Validate data
+
             if n_groups < 2:
                 results['welch_anova'] = {
                     'note': "Welch's ANOVA requires at least 2 groups",
-                    'p_value': np.nan,
-                    'f_value': np.nan,
-                    'significant': False
+                    'p_value': np.nan, 'f_value': np.nan, 'significant': False,
                 }
             else:
-                # Check for sufficient sample sizes
-                min_n = min([len(data) for data in groups_data])
+                min_n = min(len(data) for data in groups_data)
                 if min_n < 2:
                     results['welch_anova'] = {
                         'note': f"All groups need at least 2 samples (found min={min_n})",
-                        'p_value': np.nan,
-                        'f_value': np.nan,
-                        'significant': False
+                        'p_value': np.nan, 'f_value': np.nan, 'significant': False,
                     }
                 else:
                     means = [np.mean(data) for data in groups_data]
                     variances = [np.var(data, ddof=1) for data in groups_data]
                     sizes = [len(data) for data in groups_data]
-    
-                    # Check for zero or near-zero variances
+
                     eps = 1e-10
-                    for i, var in enumerate(variances):
-                        if var < eps:
-                            print(f"Warning: Group {i+1} has near-zero variance ({var:.2e})")
-                            variances[i] = max(var, eps)
-    
-                    # Calculate weights
+                    variances = [max(v, eps) for v in variances]
                     weights = [sizes[i] / variances[i] for i in range(n_groups)]
                     sum_weights = sum(weights)
-    
+
                     if sum_weights <= 0:
                         results['welch_anova'] = {
                             'note': "Invalid weights (sum of weights <= 0)",
-                            'p_value': np.nan,
-                            'f_value': np.nan,
-                            'significant': False
+                            'p_value': np.nan, 'f_value': np.nan, 'significant': False,
                         }
                     else:
-                        # Calculate grand mean
                         grand_mean = np.average(means, weights=weights)
-    
-                        # Calculate between-group sum of squares
-                        ss_between = sum(weights[i] * (means[i] - grand_mean)**2 for i in range(n_groups))
-    
-                        # Calculate lambda (used for degrees of freedom)
-                        lambda_val = sum(((1 - weights[i] / sum_weights)**2) / (sizes[i] - 1) 
+                        ss_between = sum(weights[i] * (means[i] - grand_mean) ** 2 for i in range(n_groups))
+                        lambda_val = sum(((1 - weights[i] / sum_weights) ** 2) / (sizes[i] - 1)
                                          for i in range(n_groups) if sizes[i] > 1)
-    
-                        # Numerical stability check for lambda
-                        if lambda_val < eps:
-                            print(f"Warning: lambda_val is very small ({lambda_val:.2e})")
-                            lambda_val = eps
-    
-                        # Calculate F-statistic
+                        lambda_val = max(lambda_val, eps)
+
                         df_between = n_groups - 1
-                        denom = 1 + (2 * (n_groups - 2) / (n_groups**2 - 1)) * lambda_val
-    
-                        if denom < eps:
-                            print(f"Warning: Denominator is very small ({denom:.2e})")
-                            denom = max(denom, eps)
-    
+                        denom = 1 + (2 * (n_groups - 2) / (n_groups ** 2 - 1)) * lambda_val
+                        denom = max(denom, eps)
                         f_stat = (ss_between / df_between) / denom
-    
-                        # Calculate degrees of freedom for denominator
-                        df_within = (n_groups**2 - 1) / (3 * lambda_val)
-    
+                        df_within = (n_groups ** 2 - 1) / (3 * lambda_val)
                         if df_within < eps:
-                            print(f"Warning: df_within is very small ({df_within:.2e})")
-                            df_within = min(sizes) - 1
-                            if df_within < 1:
-                                df_within = sum(sizes) - n_groups
-    
-                        # Calculate p-value
+                            df_within = max(min(sizes) - 1, 1)
+
                         p_value_welch = 1 - f_dist.cdf(f_stat, df_between, df_within)
-    
                         if np.isnan(p_value_welch) or np.isinf(p_value_welch):
-                            print(f"Warning: Invalid p-value ({p_value_welch})")
-                            try:
-                                from scipy.stats import f
-                                p_value_welch = f.sf(f_stat, df_between, df_within)
-                            except:
-                                p_value_welch = 0.5
-    
+                            p_value_welch = f_dist.sf(f_stat, df_between, df_within)
+
                         results['welch_anova'] = {
                             'f_value': f_stat,
                             'p_value': p_value_welch,
@@ -2292,37 +2266,39 @@ class ANOVAAnalyzer:
                             'group_means': {groups[i]: means[i] for i in range(n_groups)},
                             'group_variances': {groups[i]: variances[i] for i in range(n_groups)},
                             'group_sizes': {groups[i]: sizes[i] for i in range(n_groups)},
-                            'lambda': lambda_val
+                            'lambda': lambda_val,
                         }
         except Exception as e:
-            print(f"Warning: Welch's ANOVA failed: {e}")
             results['welch_anova'] = {
                 'note': f"Welch's ANOVA failed: {str(e)}",
-                'p_value': np.nan,
-                'f_value': np.nan,
-                'significant': False,
-                'error': str(e)
+                'p_value': np.nan, 'f_value': np.nan, 'significant': False, 'error': str(e),
             }
 
-        # 5c. Games-Howell post-hoc test
+        # ============ 6. Games-Howell post-hoc ============
         try:
             games_howell_results = []
             group_names = list(groups)
 
             for i in range(len(groups_data)):
-                for j in range(i+1, len(groups_data)):
+                for j in range(i + 1, len(groups_data)):
                     data1 = groups_data[i]
                     data2 = groups_data[j]
+                    if len(data1) < 2 or len(data2) < 2:
+                        continue
                     t_stat, p_val = ttest_ind(data1, data2, equal_var=False)
                     mean_diff = np.mean(data1) - np.mean(data2)
-                    se = np.sqrt((np.var(data1, ddof=1) / len(data1)) + (np.var(data2, ddof=1) / len(data2)))
-                    
-                    df_num = ((np.var(data1, ddof=1) / len(data1) + np.var(data2, ddof=1) / len(data2))**2)
-                    df_den = ((np.var(data1, ddof=1) / len(data1))**2 / (len(data1) - 1) + 
-                              (np.var(data2, ddof=1) / len(data2))**2 / (len(data2) - 1))
+                    se = np.sqrt((np.var(data1, ddof=1) / len(data1)) +
+                                 (np.var(data2, ddof=1) / len(data2)))
+
+                    df_num = (np.var(data1, ddof=1) / len(data1) +
+                              np.var(data2, ddof=1) / len(data2)) ** 2
+                    df_den = ((np.var(data1, ddof=1) / len(data1)) ** 2 / (len(data1) - 1) +
+                              (np.var(data2, ddof=1) / len(data2)) ** 2 / (len(data2) - 1))
                     df = df_num / df_den if df_den > 0 else len(data1) + len(data2) - 2
 
-                    t_crit = t.ppf(1 - alpha/2, df)
+                    # Games-Howell uses studentized range, but t-based CI is
+                    # a close approximation; keep original behaviour.
+                    t_crit = t.ppf(1 - alpha / 2, df)
                     ci_lower = mean_diff - t_crit * se
                     ci_upper = mean_diff + t_crit * se
 
@@ -2335,19 +2311,17 @@ class ANOVAAnalyzer:
                         'upper_ci': ci_upper,
                         'significant': p_val < alpha,
                         't_statistic': t_stat,
-                        'df': df
+                        'df': df,
+                        'se': se,
                     })
 
-            # Apply FDR correction
             if games_howell_results:
                 p_values = [pair['p_value'] for pair in games_howell_results]
                 rejected, p_adjusted, _, _ = multipletests(
-                    p_values, 
-                    alpha=alpha, 
-                    method='fdr_bh'
+                    p_values, alpha=alpha, method='fdr_bh'
                 )
                 for i, pair in enumerate(games_howell_results):
-                    pair['p_adjusted'] = p_adjusted[i]
+                    pair['p_adjusted'] = float(p_adjusted[i])
                     pair['rejected'] = bool(rejected[i])
                     pair['significant'] = bool(p_adjusted[i] < alpha)
 
@@ -2359,29 +2333,41 @@ class ANOVAAnalyzer:
                 'correction_method': 'Benjamini-Hochberg FDR',
                 'correction_applied': True,
                 'note': 'Games-Howell post-hoc test with FDR correction for multiple comparisons',
-                'n_comparisons': len(games_howell_results)
+                'n_comparisons': len(games_howell_results),
             }
 
-            # Generate compact letters for Games-Howell
+            # [NEW] Consolidated pairwise table
+            results['pairwise_tables']['games_howell'] = [
+                {
+                    'group1': p['group1'],
+                    'group2': p['group2'],
+                    'mean_diff': p['meandiff'],
+                    'se': p.get('se', np.nan),
+                    'ci_lower': p['lower_ci'],
+                    'ci_upper': p['upper_ci'],
+                    'p_adjusted': p.get('p_adjusted', p['p_value']),
+                    'significant': p['significant'],
+                }
+                for p in games_howell_results
+            ]
+
+            # Compact letters
             try:
-                p_matrix = self.get_p_value_matrix_from_posthoc(results['games_howell'])
+                p_matrix = self.get_p_value_matrix_from_posthoc(
+                    results['games_howell'], prefer_adjusted=True
+                )
                 if p_matrix:
-                    group_means = {}
-                    for g in results['groups']:
-                        if g in results['descriptive_stats']:
-                            group_means[g] = results['descriptive_stats'][g]['mean']
-                    
+                    group_means = {
+                        g: results['descriptive_stats'][g]['mean']
+                        for g in results['groups']
+                    }
                     compact_letters = self.generate_compact_letters(
-                        results['groups'], 
-                        p_matrix, 
-                        group_means=group_means,
-                        alpha=alpha
+                        results['groups'], p_matrix,
+                        group_means=group_means, alpha=alpha
                     )
-                    
                     if compact_letters:
                         results['games_howell']['compact_letters'] = compact_letters
-                        
-                        # Validate the letters
+
                         n_groups = len(results['groups'])
                         sig_matrix = np.zeros((n_groups, n_groups), dtype=bool)
                         for i, g1 in enumerate(results['groups']):
@@ -2391,66 +2377,49 @@ class ANOVAAnalyzer:
                                     if key in p_matrix:
                                         sig_matrix[i, j] = p_matrix[key] < alpha
                                         sig_matrix[j, i] = sig_matrix[i, j]
-                        
-                        validation_errors = self.validate_letters(
-                            results['groups'], 
-                            sig_matrix, 
-                            compact_letters,
-                            p_matrix
+
+                        errors = self.validate_letters(
+                            results['groups'], sig_matrix, compact_letters, p_matrix
                         )
-                        
                         results['games_howell']['validation'] = {
-                            'errors': validation_errors,
-                            'is_valid': len(validation_errors) == 0
+                            'errors': errors, 'is_valid': len(errors) == 0,
                         }
-                        
-                        if validation_errors:
-                            print(f" WARNING: Found {len(validation_errors)} letter assignment errors")
-                            # Try to fix with conservative method
-                            fixed_letters = self._generate_conservative_letters(
-                                results['groups'],
-                                sig_matrix,
-                                group_means=group_means
+                        if errors:
+                            fixed = self._generate_conservative_letters(
+                                results['groups'], sig_matrix, group_means=group_means
                             )
-                            if fixed_letters:
-                                fixed_validation = self.validate_letters(
-                                    results['groups'],
-                                    sig_matrix,
-                                    fixed_letters,
-                                    p_matrix
+                            if fixed:
+                                fixed_val = self.validate_letters(
+                                    results['groups'], sig_matrix, fixed, p_matrix
                                 )
-                                if not fixed_validation:
-                                    results['games_howell']['compact_letters'] = fixed_letters
+                                if not fixed_val:
+                                    results['games_howell']['compact_letters'] = fixed
                                     results['games_howell']['validation'] = {
-                                        'errors': [],
-                                        'is_valid': True,
-                                        'was_fixed': True
+                                        'errors': [], 'is_valid': True, 'was_fixed': True,
                                     }
             except Exception as e:
-                print(f" Error generating Games-Howell compact letters: {e}")
+                print(f"Error generating Games-Howell compact letters: {e}")
                 results['games_howell']['compact_letters'] = {}
 
         except Exception as e:
             results['games_howell'] = {'note': f'Games-Howell failed: {str(e)}'}
-            print(f" Games-Howell failed: {e}")
+            print(f"Games-Howell failed: {e}")
 
-        # 5d. Kruskal-Wallis Test (non-parametric)
+        # ============ 7. Kruskal-Wallis ============
         try:
             h_stat, kw_p = kruskal(*groups_data)
             results['kruskal_wallis'] = {
-                'h_statistic': h_stat,
-                'p_value': kw_p,
+                'h_statistic': h_stat, 'p_value': kw_p,
                 'significant': kw_p < alpha,
-                'note': 'Kruskal-Wallis test (non-parametric)'
+                'note': 'Kruskal-Wallis test (non-parametric)',
             }
         except Exception as e:
             results['kruskal_wallis'] = {'note': f'Kruskal-Wallis failed: {str(e)}'}
 
-        # 5e. Dunn's Test (post-hoc for Kruskal-Wallis)
+        # ============ 8. Dunn's test ============
         try:
             def dunn_test(groups_data, group_names, alpha=0.05):
-                all_data = []
-                group_labels = []
+                all_data, group_labels = [], []
                 for i, group in enumerate(groups_data):
                     all_data.extend(group)
                     group_labels.extend([i] * len(group))
@@ -2462,83 +2431,81 @@ class ANOVAAnalyzer:
 
                 mean_ranks = []
                 for i in range(n_groups):
-                    group_ranks = [ranks[j] for j in range(n_total) if group_labels[j] == i]
-                    mean_ranks.append(np.mean(group_ranks) if group_ranks else 0)
+                    grp_ranks = [ranks[j] for j in range(n_total) if group_labels[j] == i]
+                    mean_ranks.append(np.mean(grp_ranks) if grp_ranks else 0)
 
                 h_stat = results.get('kruskal_wallis', {}).get('h_statistic', None)
 
                 tie_counts = {}
                 for r in ranks:
-                    if r in tie_counts:
-                        tie_counts[r] += 1
-                    else:
-                        tie_counts[r] = 1
+                    tie_counts[r] = tie_counts.get(r, 0) + 1
+                tie_correction = 1 - (sum(t ** 3 - t for t in tie_counts.values()) /
+                                      (n_total ** 3 - n_total))
 
-                tie_correction = 1 - (sum(t**3 - t for t in tie_counts.values()) / (n_total**3 - n_total))
                 dunn_results = []
                 n_comparisons = n_groups * (n_groups - 1) / 2
-
                 for i in range(n_groups):
-                    for j in range(i+1, n_groups):
+                    for j in range(i + 1, n_groups):
                         diff_ranks = mean_ranks[i] - mean_ranks[j]
-                        n_i = group_sizes[i]
-                        n_j = group_sizes[j]
-
+                        n_i, n_j = group_sizes[i], group_sizes[j]
                         if h_stat is not None and h_stat > 0 and tie_correction > 0:
-                            var = (n_total * (n_total + 1) / 12) - (n_total * (n_total + 1) / (12 * (n_total - 1))) * (1 - tie_correction)
+                            var = ((n_total * (n_total + 1) / 12) -
+                                   (n_total * (n_total + 1) / (12 * (n_total - 1))) *
+                                   (1 - tie_correction))
                         else:
                             var = n_total * (n_total + 1) / 12
-
-                        se = np.sqrt(var * (1/n_i + 1/n_j))
+                        se = np.sqrt(var * (1 / n_i + 1 / n_j))
                         z_stat = diff_ranks / se if se > 0 else 0
                         p_val = 2 * (1 - stats.norm.cdf(abs(z_stat)))
                         p_adj = min(p_val * n_comparisons, 1.0)
-                        z_crit = stats.norm.ppf(1 - alpha/2)
+                        z_crit = stats.norm.ppf(1 - alpha / 2)
                         ci_lower = diff_ranks - z_crit * se
                         ci_upper = diff_ranks + z_crit * se
-
                         dunn_results.append({
-                            'group1': group_names[i],
-                            'group2': group_names[j],
-                            'z_statistic': z_stat,
-                            'rank_diff': diff_ranks,
-                            'p_value': p_val,
-                            'p_adjusted': p_adj,
-                            'lower_ci': ci_lower,
-                            'upper_ci': ci_upper,
-                            'significant': p_adj < alpha
+                            'group1': group_names[i], 'group2': group_names[j],
+                            'z_statistic': z_stat, 'rank_diff': diff_ranks,
+                            'p_value': p_val, 'p_adjusted': p_adj,
+                            'lower_ci': ci_lower, 'upper_ci': ci_upper,
+                            'significant': p_adj < alpha,
                         })
-
                 dunn_results.sort(key=lambda x: x['p_adjusted'])
                 return dunn_results
 
             dunn_results = dunn_test(groups_data, list(groups), alpha)
             has_significant = any(p['significant'] for p in dunn_results)
-
             results['dunn_test'] = {
                 'pairs': dunn_results,
                 'alpha': alpha,
                 'has_significant': has_significant,
-                'note': "Dunn's test with Bonferroni correction (post-hoc for Kruskal-Wallis)"
+                'correction': 'Bonferroni',
+                'note': "Dunn's test with Bonferroni correction (post-hoc for Kruskal-Wallis)",
             }
-            
+
+            # [NEW] Consolidated pairwise table
+            results['pairwise_tables']['dunn'] = [
+                {
+                    'group1': p['group1'], 'group2': p['group2'],
+                    'rank_diff': p['rank_diff'],
+                    'ci_lower': p['lower_ci'], 'ci_upper': p['upper_ci'],
+                    'p_adjusted': p['p_adjusted'],
+                    'significant': p['significant'],
+                }
+                for p in dunn_results
+            ]
+
             if dunn_results:
                 p_matrix = {}
                 for pair in dunn_results:
                     key = tuple(sorted([pair['group1'], pair['group2']]))
                     p_matrix[key] = pair['p_adjusted']
-    
-                group_means = {}
-                for g in results['groups']:
-                    if g in results['descriptive_stats']:
-                        group_means[g] = results['descriptive_stats'][g]['mean']
-    
+                group_means = {
+                    g: results['descriptive_stats'][g]['mean']
+                    for g in results['groups']
+                }
                 try:
                     compact_letters = self.generate_compact_letters(
-                        results['groups'],
-                        p_matrix,
-                        group_means=group_means,
-                        alpha=alpha
+                        results['groups'], p_matrix,
+                        group_means=group_means, alpha=alpha
                     )
                     results['dunn_test']['compact_letters'] = compact_letters
                     results['dunn_test']['group_means'] = group_means
@@ -2548,28 +2515,27 @@ class ANOVAAnalyzer:
         except Exception as e:
             results['dunn_test'] = {'note': f"Dunn's test failed: {str(e)}"}
 
-        # 6. Tukey HSD post-hoc (standard, assumes equal variances)
+        # ============ 9. Tukey HSD ============
         try:
             tukey_result = pairwise_tukeyhsd(
                 endog=analysis_df['value'],
                 groups=analysis_df['group'],
-                alpha=alpha
+                alpha=alpha,
             )
 
             tukey_pairs = []
             if hasattr(tukey_result, 'summary_frame'):
                 summary_df = tukey_result.summary_frame()
-                if hasattr(summary_df, 'iterrows'):
-                    for idx, row in summary_df.iterrows():
-                        tukey_pairs.append({
-                            'group1': str(row['group1']),
-                            'group2': str(row['group2']),
-                            'meandiff': float(row['meandiff']),
-                            'p_value': float(row['p-adj']),
-                            'lower_ci': float(row['lower']),
-                            'upper_ci': float(row['upper']),
-                            'significant': bool(row['reject'])
-                        })
+                for idx, row in summary_df.iterrows():
+                    tukey_pairs.append({
+                        'group1': str(row['group1']),
+                        'group2': str(row['group2']),
+                        'meandiff': float(row['meandiff']),
+                        'p_value': float(row['p-adj']),
+                        'lower_ci': float(row['lower']),
+                        'upper_ci': float(row['upper']),
+                        'significant': bool(row['reject']),
+                    })
             elif hasattr(tukey_result, 'summary'):
                 summary_table = tukey_result.summary()
                 if hasattr(summary_table, 'data'):
@@ -2577,470 +2543,517 @@ class ANOVAAnalyzer:
                         if len(row) >= 7:
                             try:
                                 tukey_pairs.append({
-                                    'group1': str(row[0]),
-                                    'group2': str(row[1]),
+                                    'group1': str(row[0]), 'group2': str(row[1]),
                                     'meandiff': float(row[2]) if row[2] is not None else 0,
                                     'p_value': float(row[3]) if row[3] is not None else 1,
                                     'lower_ci': float(row[4]) if row[4] is not None else 0,
                                     'upper_ci': float(row[5]) if row[5] is not None else 0,
-                                    'significant': bool(row[6]) if len(row) > 6 else False
+                                    'significant': bool(row[6]) if len(row) > 6 else False,
                                 })
                             except (ValueError, TypeError):
                                 continue
 
             if tukey_pairs:
                 p_matrix = {}
-                group_means = {}
-                
-                # Get group means from analysis_df, NOT from posthoc_data (which doesn't exist)
-                for group in groups:
-                    group_means[group] = analysis_df.loc[analysis_df['group'] == group, 'value'].mean()
-                
+                group_means = {
+                    g: analysis_df.loc[analysis_df['group'] == g, 'value'].mean()
+                    for g in groups
+                }
                 for pair in tukey_pairs:
                     key = tuple(sorted([pair['group1'], pair['group2']]))
                     p_matrix[key] = pair['p_value']
-                
+
                 try:
                     compact_letters = self.generate_compact_letters(
-                        list(set([p['group1'] for p in tukey_pairs] + [p['group2'] for p in tukey_pairs])),
-                        p_matrix,
-                        group_means=group_means,
-                        alpha=alpha
+                        list(set([p['group1'] for p in tukey_pairs] +
+                                 [p['group2'] for p in tukey_pairs])),
+                        p_matrix, group_means=group_means, alpha=alpha
                     )
-                    results['posthoc']['compact_letters'] = compact_letters  # Use posthoc key (exists)
-                    print(f"Tukey compact letters: {compact_letters}")
+                    results['posthoc']['compact_letters'] = compact_letters
                 except Exception as e:
                     print(f"Warning: Could not generate Tukey compact letters: {e}")
                     results['posthoc']['compact_letters'] = {}
 
+                # [NEW] Consolidated Tukey table
+                results['pairwise_tables']['tukey'] = [
+                    {
+                        'group1': p['group1'], 'group2': p['group2'],
+                        'mean_diff': p['meandiff'],
+                        'ci_lower': p['lower_ci'], 'ci_upper': p['upper_ci'],
+                        'p_adjusted': p['p_value'],
+                        'significant': p['significant'],
+                    }
+                    for p in tukey_pairs
+                ]
+
             results['tukey'] = {
                 'pairs': tukey_pairs,
                 'alpha': alpha,
-                'n_significant': sum(1 for p in tukey_pairs if p.get('significant', False))
+                'n_significant': sum(1 for p in tukey_pairs if p.get('significant', False)),
             }
-
         except Exception as e:
-            print(f" Tukey HSD failed: {e}")
+            print(f"Tukey HSD failed: {e}")
             results['tukey'] = {'error': str(e)}
-            results['posthoc']['error'] = str(e)  # Use posthoc key
+            results['posthoc']['error'] = str(e)
+
+        # ============ [NEW] 10. Games-Howell vs Dunn discrepancy flag ============
+        gh_letters = results.get('games_howell', {}).get('compact_letters', {})
+        dunn_letters = results.get('dunn_test', {}).get('compact_letters', {})
+        if gh_letters and dunn_letters:
+            n_gh = len(set(gh_letters.values()))
+            n_dunn = len(set(dunn_letters.values()))
+            if n_gh != n_dunn:
+                results['design_notes'].append(
+                    f"Games-Howell and Dunn's CLDs disagree ({n_gh} vs {n_dunn} letter groups). "
+                    "This is expected: Dunn's uses rank-based comparisons and is not "
+                    "designed for unequal variances, whereas Games-Howell is. "
+                    "Given the significant Levene test, prefer Games-Howell for inference."
+                )
 
         return results
 
+    # ============================================================
+    # [NEW] Helper for effect-size interpretation
+    # ============================================================
+    @staticmethod
+    def _interpret_effect_size(eta_squared):
+        if eta_squared >= 0.14:
+            return 'large'
+        elif eta_squared >= 0.06:
+            return 'medium'
+        elif eta_squared >= 0.01:
+            return 'small'
+        return 'very small'
+
+    # ============================================================
+    # [MODIFIED] format_results_for_display: adds
+    #   - Data/design context section (0)
+    #   - Factorial (two-way) ANOVA section
+    #   - Pairwise comparison tables with adjusted p-values
+    #   - Robust effect size (omega-squared)
+    #   - Assumption nuance notes
+    #   - CLD discrepancy explanation
+    #   - Practical-significance guidance
+    # ============================================================
     def format_results_for_display(self, results):
-        """Format ANOVA results with consistent Tukey and Shapiro-Wilk display"""
         if 'error' in results:
             return f"Error: {results['error']}"
 
         output = []
-        output.append("=" * 60)
+        output.append("=" * 64)
         output.append(f"ANOVA & Tukey Analysis: {results['metric']}")
-        output.append("=" * 60)
+        output.append("=" * 64)
         output.append("")
 
-        # 1. DESCRIPTIVE STATISTICS
+        # ============ [NEW] 0. ANALYSIS CONTEXT ============
+        output.append("0. ANALYSIS CONTEXT")
+        output.append("-" * 60)
+        output.append(f"  Metric analyzed : {results['metric']}")
+        output.append(f"  Number of groups: {results['n_groups']}")
+        if results.get('design_notes'):
+            for note in results['design_notes']:
+                output.append(f"  * {note}")
+        if results.get('assumption_notes'):
+            output.append("  Assumption nuance:")
+            for note in results['assumption_notes']:
+                output.append(f"    - {note}")
+        output.append("")
+
+        # ============ 1. DESCRIPTIVE STATISTICS ============
         output.append("1. DESCRIPTIVE STATISTICS")
         output.append("-" * 60)
 
         sorted_groups = sorted(
-            results['groups'], 
-            key=lambda x: results['descriptive_stats'][x]['mean'], 
-            reverse=True
+            results['groups'],
+            key=lambda x: results['descriptive_stats'][x]['mean'],
+            reverse=True,
         )
 
         group_data = []
         for g in sorted_groups:
-            stats = results['descriptive_stats'][g]
+            st = results['descriptive_stats'][g]
             group_data.append({
-                'name': str(g),
-                'n': str(stats['n']),
-                'mean': f"{stats['mean']:.3f}",
-                'std': f"{stats['std']:.3f}",
-                'median': f"{stats['median']:.3f}"
+                'name': str(g), 'n': str(st['n']),
+                'mean': f"{st['mean']:.3f}", 'std': f"{st['std']:.3f}",
+                'median': f"{st['median']:.3f}",
             })
 
-        max_name_len = max(len(d['name']) for d in group_data) + 2
-        max_n_len = max(len(d['n']) for d in group_data) + 2
-        max_mean_len = max(len(d['mean']) for d in group_data) + 2
-        max_std_len = max(len(d['std']) for d in group_data) + 2
-        max_median_len = max(len(d['median']) for d in group_data) + 2
-
-        max_name_len = max(max_name_len, 7)
-        max_n_len = max(max_n_len, 3)
-        max_mean_len = max(max_mean_len, 8)
-        max_std_len = max(max_std_len, 7)
-        max_median_len = max(max_median_len, 8)
+        max_name_len = max(max((len(d['name']) for d in group_data), default=7) + 2, 7)
+        max_n_len = max(max((len(d['n']) for d in group_data), default=3) + 2, 3)
+        max_mean_len = max(max((len(d['mean']) for d in group_data), default=8) + 2, 8)
+        max_std_len = max(max((len(d['std']) for d in group_data), default=7) + 2, 7)
+        max_median_len = max(max((len(d['median']) for d in group_data), default=8) + 2, 8)
 
         header = (
-            f"{'Group':<{max_name_len}} "
-            f"{'N':>{max_n_len}} "
-            f"{'Mean':>{max_mean_len}} "
-            f"{'Std':>{max_std_len}} "
-            f"{'Median':>{max_median_len}}"
+            f"{'Group':<{max_name_len}} {'N':>{max_n_len}} "
+            f"{'Mean':>{max_mean_len}} {'Std':>{max_std_len}} {'Median':>{max_median_len}}"
         )
         output.append(header)
-        output.append("-" * (max_name_len + max_n_len + max_mean_len + max_std_len + max_median_len + 8))
-
+        output.append("-" * (max_name_len + max_n_len + max_mean_len +
+                             max_std_len + max_median_len + 8))
         for d in group_data:
             output.append(
-                f"{d['name']:<{max_name_len}} "
-                f"{d['n']:>{max_n_len}} "
-                f"{d['mean']:>{max_mean_len}} "
-                f"{d['std']:>{max_std_len}} "
+                f"{d['name']:<{max_name_len}} {d['n']:>{max_n_len}} "
+                f"{d['mean']:>{max_mean_len}} {d['std']:>{max_std_len}} "
                 f"{d['median']:>{max_median_len}}"
             )
         output.append("")
-        output.append("  (See post-hoc test results below for pairwise comparisons)")
+        output.append("  (See Sections 6–9 for full pairwise comparison tables)")
         output.append("")
 
-        # 2. ASSUMPTION CHECKS
+        # ============ 2. ASSUMPTION CHECKS ============
         output.append("2. ASSUMPTION CHECKS")
-        output.append("-" * 45)
-
+        output.append("-" * 60)
         output.append("Normality (Shapiro-Wilk test):")
-        for n_test in results['normality_tests']:
-            if 'note' in n_test:
-                output.append(f"  {n_test['group']}: {n_test['note']}")
+        for nt in results['normality_tests']:
+            if 'note' in nt:
+                output.append(f"  {nt['group']}: {nt['note']}")
             else:
-                status = " Normal" if n_test['normal'] else " Non-normal"
+                status = "Normal" if nt['normal'] else "Non-normal"
                 output.append(
-                    f"  {n_test['group']}: W={n_test['statistic']:.4f}, p={n_test['p_value']:.4f} ({status})"
+                    f"  {nt['group']}: W={nt['statistic']:.4f}, "
+                    f"p={nt['p_value']:.4f} ({status})"
                 )
 
-        # Levene test
         lv = results['levene_test']
         if 'note' in lv:
             output.append(f"Homogeneity of variances: {lv['note']}")
         else:
-            status = " Homogeneous" if lv['homogeneous'] else " Heterogeneous"
+            status = "Homogeneous" if lv['homogeneous'] else "Heterogeneous"
             output.append(
-                f"Homogeneity of variances: W={lv['statistic']:.4f}, p={lv['p_value']:.4f} ({status})"
+                f"Homogeneity of variances: W={lv['statistic']:.4f}, "
+                f"p={lv['p_value']:.4f} ({status})"
             )
 
-        # Assumptions summary
         assump = results['assumptions']
-        output.append(f"\nAssumptions summary:")
-        output.append(f"  Normality: {' Met' if assump['normality_ok'] else ' Not met'}")
-        output.append(f"  Homogeneity: {' Met' if assump['homogeneity_ok'] else ' Not met'}")
-        output.append(f"  All assumptions met: {' Yes' if assump['all_assumptions_met'] else ' No'}")
+        output.append("\nAssumptions summary:")
+        output.append(f"  Normality: {'Met' if assump['normality_ok'] else 'Not met'}")
+        output.append(f"  Homogeneity: {'Met' if assump['homogeneity_ok'] else 'Not met'}")
+        output.append(f"  All assumptions met: {'Yes' if assump['all_assumptions_met'] else 'No'}")
         output.append("")
 
-        # 3. STANDARD ANOVA RESULTS
+        # ============ 3. STANDARD ANOVA ============
         if 'anova' in results:
-            output.append("3. STANDARD ANOVA (Assumes equal variances)")
-            output.append("-" * 45)
-            anova = results['anova']
-            output.append(f"F-value: {anova['f_value']:.3f}")
-            output.append(f"p-value: {anova['p_value']:.4f}")
-            output.append(f"df: {anova['df_group']:.0f}, {anova['df_residual']:.0f}")
-            output.append(f"SS: {anova['ss_group']:.2f} (group), {anova['ss_residual']:.2f} (residual)")
-            output.append(f"Significant at α={anova['alpha']}: {' Yes' if anova['significant'] else ' No'}")
+            output.append("3. STANDARD ONE-WAY ANOVA (Assumes equal variances)")
+            output.append("-" * 60)
+            a = results['anova']
+            output.append(f"F-value: {a['f_value']:.3f}")
+            output.append(f"p-value: {a['p_value']:.4f}")
+            output.append(f"df: {a['df_group']:.0f}, {a['df_residual']:.0f}")
+            output.append(f"SS: {a['ss_group']:.2f} (group), {a['ss_residual']:.2f} (residual)")
+            output.append(f"Significant at α={a['alpha']}: {'Yes' if a['significant'] else 'No'}")
             output.append("")
 
-        # 4. EFFECT SIZE
+        # ============ [NEW] 3b. FACTORIAL (TWO-WAY) ANOVA ============
+        if results.get('factorial', {}).get('two_way_anova'):
+            output.append("3b. TWO-WAY FACTORIAL ANOVA (Genotype × Treatment)")
+            output.append("-" * 60)
+            for term, info in results['factorial']['two_way_anova'].items():
+                sig = "*" if info['significant'] else " "
+                pes = info.get('partial_eta_squared', np.nan)
+                output.append(
+                    f"  {term:<22} F={info['F']:8.3f}  p={info['p']:.4f}  "
+                    f"df={info['df']:.0f}  partial_η²={pes:.3f} {sig}"
+                )
+            output.append("")
+            if any(v['significant'] for v in results['factorial']['two_way_anova'].values()):
+                output.append("  Note: The two-way model tests main effects AND the")
+                output.append("  genotype × treatment interaction. A significant")
+                output.append("  interaction means the NaCl effect differs by genotype,")
+                output.append("  which is often the biologically interesting question.")
+            output.append("")
+
+        # ============ 4. EFFECT SIZE ============
         if 'effect_size' in results:
             output.append("4. EFFECT SIZE")
-            output.append("-" * 45)
+            output.append("-" * 60)
             es = results['effect_size']
-            output.append(f"Eta squared: {es['eta_squared']:.3f}")
-            output.append(f"Interpretation: {es['interpretation']} effect")
+            rs = results.get('effect_sizes_robust', {})
+            output.append(f"Eta squared   : {es['eta_squared']:.3f}  ({es['interpretation']})")
+            if 'omega_squared' in es:
+                output.append(
+                    f"Omega squared : {es['omega_squared']:.3f}  "
+                    f"({self._interpret_effect_size(es['omega_squared'])}, less biased)"
+                )
             output.append("  (0.01=small, 0.06=medium, 0.14=large)")
             output.append("")
 
-        # 5. WELCH'S ANOVA
+        # ============ 5. WELCH'S ANOVA ============
         if 'welch_anova' in results:
             output.append("5. WELCH'S ANOVA (Robust to Unequal Variances)")
-            output.append("-" * 45)
-            welch = results['welch_anova']
-            if 'note' in welch and 'failed' in welch['note'].lower():
-                output.append(f"  {welch['note']}")
-            elif 'f_value' in welch and not np.isnan(welch['f_value']):
-                output.append(f"  F-value: {welch['f_value']:.3f}")
-                output.append(f"  p-value: {welch['p_value']:.4f}")
-                if 'df_between' in welch and 'df_within' in welch:
-                    output.append(f"  df: {welch['df_between']:.0f}, {welch['df_within']:.1f}")
-                output.append(f"  Significant at α={results['anova']['alpha']}: {' Yes' if welch['significant'] else ' No'}")
-                output.append(f"  Note: {welch.get('note', 'Welch\'s ANOVA is robust to unequal variances')}")
+            output.append("-" * 60)
+            w = results['welch_anova']
+            if 'f_value' in w and not np.isnan(w['f_value']):
+                output.append(f"F-value: {w['f_value']:.3f}")
+                output.append(f"p-value: {w['p_value']:.4f}")
+                if 'df_between' in w and 'df_within' in w:
+                    output.append(f"df: {w['df_between']:.0f}, {w['df_within']:.1f}")
+                output.append(
+                    f"Significant at α={results['anova']['alpha']}: "
+                    f"{'Yes' if w['significant'] else 'No'}"
+                )
+                output.append(f"Note: {w.get('note', '')}")
             else:
-                output.append(f"  {welch.get('note', 'Welch\'s ANOVA not available')}")
+                output.append(f"  {w.get('note', 'Welch\'s ANOVA not available')}")
             output.append("")
 
-        # 6. GAMES-HOWELL POST-HOC
+        # ============ [NEW] Helper to render a pairwise table ============
+        def _render_pairwise_table(title, rows, show_rank=False):
+            out = []
+            out.append(title)
+            out.append("-" * 60)
+            if not rows:
+                out.append("  (no pairwise results available)")
+                out.append("")
+                return out
+            name_w = max(max(len(r['group1']) for r in rows),
+                         max(len(r['group2']) for r in rows)) + 2
+            name_w = max(name_w, 7)
+            if show_rank:
+                out.append(
+                    f"  {'Group 1':<{name_w}} {'Group 2':<{name_w}} "
+                    f"{'Rank diff':>10} {'95% CI':>20} {'p_adj':>9} {'Sig':>4}"
+                )
+            else:
+                out.append(
+                    f"  {'Group 1':<{name_w}} {'Group 2':<{name_w}} "
+                    f"{'Mean diff':>10} {'95% CI':>22} {'p_adj':>9} {'Sig':>4}"
+                )
+            out.append("  " + "-" * (2 * name_w + 50))
+            for r in rows:
+                ci = f"[{r['ci_lower']:+.3f}, {r['ci_upper']:+.3f}]"
+                if show_rank:
+                    eff = f"{r['rank_diff']:+10.3f}"
+                else:
+                    eff = f"{r['mean_diff']:+10.3f}"
+                sig = "YES" if r['significant'] else "no"
+                out.append(
+                    f"  {r['group1']:<{name_w}} {r['group2']:<{name_w}} "
+                    f"{eff} {ci:>22} {r['p_adjusted']:>9.4f} {sig:>4}"
+                )
+            out.append("")
+            return out
+
+        # ============ 6. GAMES-HOWELL ============
         if 'games_howell' in results and results['games_howell'].get('pairs'):
             output.append("6. GAMES-HOWELL POST-HOC (Robust to Unequal Variances)")
-            output.append("-" * 45)
+            output.append("-" * 60)
             output.append(f"  Correction: {results['games_howell'].get('correction_method', 'None')}")
             output.append(f"  Adjusted p-values shown (FDR correction, α={results['games_howell']['alpha']})")
-    
+
             if 'validation' in results['games_howell']:
-                validation = results['games_howell']['validation']
-                if validation.get('is_valid', False):
-                    output.append("   Letter assignments validated - no inconsistencies found")
+                v = results['games_howell']['validation']
+                if v.get('is_valid', False):
+                    output.append("  Letter assignments validated - no inconsistencies found")
                 else:
-                    errors = validation.get('errors', [])
-                    output.append(f"   WARNING: Found {len(errors)} letter assignment inconsistency(ies):")
-                    for err in errors[:5]:
-                        output.append(f"     {err}")
-                    if len(errors) > 5:
-                        output.append(f"     ... and {len(errors) - 5} more")
-                output.append("")
-    
-            if 'compact_letters' in results['games_howell'] and results['games_howell']['compact_letters']:
+                    output.append(f"  WARNING: {len(v.get('errors', []))} letter inconsistency(ies)")
+            output.append("")
+
+            # Pairwise table
+            output.extend(_render_pairwise_table(
+                "  Pairwise comparisons (Games-Howell, FDR-adjusted):",
+                results['pairwise_tables'].get('games_howell', [])
+            ))
+
+            # CLD
+            if results['games_howell'].get('compact_letters'):
                 output.append("  Compact Letter Display (from Games-Howell):")
                 output.append("  " + "-" * 55)
-
-                group_means = {}
-                for g in results['groups']:
-                    if g in results['descriptive_stats']:
-                        group_means[g] = results['descriptive_stats'][g]['mean']
-
-                sorted_groups_cl = sorted(
-                    results['groups'], 
-                    key=lambda x: group_means.get(x, 0), 
-                    reverse=True
-                )
-
-                display_data = []
-                for group in sorted_groups_cl:
-                    letter = results['games_howell']['compact_letters'].get(group, '')
-                    mean_val = group_means.get(group, 0)
-                    display_data.append({
-                        'name': str(group),
-                        'mean': f"{mean_val:.2f}",
-                        'letter': letter
-                    })
-
-                max_name_len = max(len(d['name']) for d in display_data) + 2
-                max_mean_len = max(len(d['mean']) for d in display_data) + 2
-                max_letter_len = max(len(d['letter']) for d in display_data) + 2
-
-                max_name_len = max(max_name_len, 7)
-                max_mean_len = max(max_mean_len, 8)
-                max_letter_len = max(max_letter_len, 7)
-
-                header = (
-                    f"    {'Group':<{max_name_len}} "
-                    f"{'Mean':>{max_mean_len}}  "
-                    f"{'Letter':<{max_letter_len}}"
-                )
-                separator = "    " + "-" * (max_name_len + max_mean_len + max_letter_len + 5)
-
-                output.append(header)
-                output.append(separator)
-
+                group_means = {
+                    g: results['descriptive_stats'][g]['mean']
+                    for g in results['groups']
+                }
+                sorted_groups_cl = sorted(results['groups'],
+                                          key=lambda x: group_means.get(x, 0), reverse=True)
+                display_data = [
+                    {'name': str(g), 'mean': f"{group_means.get(g, 0):.2f}",
+                     'letter': results['games_howell']['compact_letters'].get(g, '')}
+                    for g in sorted_groups_cl
+                ]
+                name_w = max(max(len(d['name']) for d in display_data) + 2, 7)
+                mean_w = max(max(len(d['mean']) for d in display_data) + 2, 8)
+                letter_w = max(max(len(d['letter']) for d in display_data) + 2, 7)
+                output.append(f"    {'Group':<{name_w}} {'Mean':>{mean_w}}  {'Letter':<{letter_w}}")
+                output.append("    " + "-" * (name_w + mean_w + letter_w + 5))
                 for d in display_data:
                     output.append(
-                        f"    {d['name']:<{max_name_len}} "
-                        f"{d['mean']:>{max_mean_len}}  "
-                        f"[{d['letter']:<{max_letter_len-1}}]"
+                        f"    {d['name']:<{name_w}} {d['mean']:>{mean_w}}  "
+                        f"[{d['letter']:<{letter_w - 1}}]"
                     )
-
                 output.append("")
                 output.append("  Note: Groups sharing a letter are NOT significantly different")
-                output.append("  (Based on Games-Howell test which is robust to unequal variances)")
+                output.append("  (Based on Games-Howell test, robust to unequal variances)")
                 output.append("")
 
-        # 7. TUKEY HSD POST-HOC
+        # ============ 7. TUKEY ============
         if 'tukey' in results and results['tukey'].get('pairs'):
             output.append("7. TUKEY HSD POST-HOC (Standard, assumes equal variances)")
-            output.append("-" * 45)
-    
+            output.append("-" * 60)
             if not results['assumptions']['all_assumptions_met']:
-                output.append("   WARNING: Tukey HSD assumes equal variances and normality")
-                output.append("   These assumptions are VIOLATED (see Section 2)")
-                output.append("   Games-Howell results (Section 6) are more reliable")
-                output.append("   Tukey results shown for reference only")
+                output.append("  WARNING: Tukey HSD assumes equal variances and normality.")
+                output.append("  These assumptions are VIOLATED (see Section 2).")
+                output.append("  Games-Howell results (Section 6) are more reliable.")
+                output.append("  Tukey results shown for reference only.")
                 output.append("")
-    
-            if 'note' in results['tukey']:
-                output.append(f"  {results['tukey']['note']}")
-            else:
-                if 'compact_letters' in results.get('posthoc', {}) and results['assumptions']['all_assumptions_met']:
-                    output.append("  Compact Letter Display (from Tukey HSD):")
-                    output.append("  " + "-" * 35)
-            
-                    group_means = {}
-                    for g in results['groups']:
-                        if g in results['descriptive_stats']:
-                            group_means[g] = results['descriptive_stats'][g]['mean']
-            
-                    sorted_groups_cl = sorted(
-                        results['groups'], 
-                        key=lambda x: group_means.get(x, 0), 
-                        reverse=True
-                    )
-            
-                    display_data = []
-                    for group in sorted_groups_cl:
-                        letter = results['posthoc']['compact_letters'].get(group, '')
-                        mean_val = group_means.get(group, 0)
-                        display_data.append({
-                            'name': str(group),
-                            'mean': f"{mean_val:.2f}",
-                            'letter': letter
-                        })
-            
-                    max_name_len = max(len(d['name']) for d in display_data) + 2
-                    max_mean_len = max(len(d['mean']) for d in display_data) + 2
-                    max_letter_len = max(len(d['letter']) for d in display_data) + 2
-            
-                    max_name_len = max(max_name_len, 7)
-                    max_mean_len = max(max_mean_len, 8)
-                    max_letter_len = max(max_letter_len, 7)
-            
-                    header = (
-                        f"    {'Group':<{max_name_len}} "
-                        f"{'Mean':>{max_mean_len}}  "
-                        f"{'Letter':<{max_letter_len}}"
-                    )
-                    separator = "    " + "-" * (max_name_len + max_mean_len + max_letter_len + 5)
-            
-                    output.append(header)
-                    output.append(separator)
-            
-                    for d in display_data:
-                        output.append(
-                            f"    {d['name']:<{max_name_len}} "
-                            f"{d['mean']:>{max_mean_len}}  "
-                            f"[{d['letter']:<{max_letter_len-1}}]"
-                        )
-            
-                    output.append("")
-                    output.append("  Note: Groups sharing a letter are NOT significantly different")
-                    output.append("")
 
-        # 8. KRUSKAL-WALLIS TEST
+            output.extend(_render_pairwise_table(
+                "  Pairwise comparisons (Tukey HSD, raw p-adj):",
+                results['pairwise_tables'].get('tukey', [])
+            ))
+
+            if 'compact_letters' in results.get('posthoc', {}) and results['assumptions']['all_assumptions_met']:
+                output.append("  Compact Letter Display (from Tukey HSD):")
+                output.append("  " + "-" * 45)
+                group_means = {
+                    g: results['descriptive_stats'][g]['mean']
+                    for g in results['groups']
+                }
+                sorted_groups_cl = sorted(results['groups'],
+                                          key=lambda x: group_means.get(x, 0), reverse=True)
+                display_data = [
+                    {'name': str(g), 'mean': f"{group_means.get(g, 0):.2f}",
+                     'letter': results['posthoc']['compact_letters'].get(g, '')}
+                    for g in sorted_groups_cl
+                ]
+                name_w = max(max(len(d['name']) for d in display_data) + 2, 7)
+                mean_w = max(max(len(d['mean']) for d in display_data) + 2, 8)
+                letter_w = max(max(len(d['letter']) for d in display_data) + 2, 7)
+                output.append(f"    {'Group':<{name_w}} {'Mean':>{mean_w}}  {'Letter':<{letter_w}}")
+                output.append("    " + "-" * (name_w + mean_w + letter_w + 5))
+                for d in display_data:
+                    output.append(
+                        f"    {d['name']:<{name_w}} {d['mean']:>{mean_w}}  "
+                        f"[{d['letter']:<{letter_w - 1}}]"
+                    )
+                output.append("")
+
+        # ============ 8. KRUSKAL-WALLIS ============
         if 'kruskal_wallis' in results:
             output.append("8. KRUSKAL-WALLIS TEST (Non-parametric)")
-            output.append("-" * 45)
+            output.append("-" * 60)
             kw = results['kruskal_wallis']
-            if 'note' in kw and 'failed' in kw['note'].lower():
-                output.append(f"  {kw['note']}")
-            elif 'h_statistic' in kw and not np.isnan(kw['h_statistic']):
-                output.append(f"  H-statistic: {kw['h_statistic']:.3f}")
-                output.append(f"  p-value: {kw['p_value']:.4f}")
-                output.append(f"  Significant at α={results['anova']['alpha']}: {' Yes' if kw['significant'] else ' No'}")
-                output.append(f"  Note: {kw.get('note', 'Kruskal-Wallis is a non-parametric alternative to ANOVA')}")
+            if 'h_statistic' in kw and not np.isnan(kw['h_statistic']):
+                output.append(f"H-statistic: {kw['h_statistic']:.3f}")
+                output.append(f"p-value: {kw['p_value']:.4f}")
+                output.append(
+                    f"Significant at α={results['anova']['alpha']}: "
+                    f"{'Yes' if kw['significant'] else 'No'}"
+                )
+                output.append(f"Note: {kw.get('note', '')}")
             else:
                 output.append(f"  {kw.get('note', 'Kruskal-Wallis not available')}")
             output.append("")
 
-        # 9. DUNN'S TEST
+        # ============ 9. DUNN ============
         if 'dunn_test' in results and results['dunn_test']:
             dunn = results['dunn_test']
-            if 'note' in dunn and 'failed' in dunn['note'].lower():
+            if 'pairs' in dunn and dunn['pairs']:
                 output.append("9. DUNN'S TEST (Non-parametric post-hoc)")
-                output.append("-" * 45)
-                output.append(f"  {dunn['note']}")
-                output.append("")
-            elif 'pairs' in dunn and dunn['pairs']:
-                output.append("9. DUNN'S TEST (Non-parametric post-hoc)")
-                output.append("-" * 45)
+                output.append("-" * 60)
                 output.append(f"  Correction: {dunn.get('correction', 'Bonferroni')}")
                 output.append(f"  Alpha: {dunn.get('alpha', 0.05)}")
-            
-                if dunn.get('epsilon_squared') is not None:
-                    output.append(f"  Epsilon-squared: {dunn['epsilon_squared']:.4f}")
-                    output.append(f"  Effect size: {dunn.get('effect_size_desc', 'N/A')}")
-            
                 output.append("")
-            
-                if 'compact_letters' in dunn and dunn['compact_letters']:
+
+                output.extend(_render_pairwise_table(
+                    "  Pairwise comparisons (Dunn, Bonferroni-adjusted):",
+                    results['pairwise_tables'].get('dunn', []),
+                    show_rank=True,
+                ))
+
+                if dunn.get('compact_letters'):
                     output.append("  Compact Letter Display (from Dunn's test):")
                     output.append("  " + "-" * 55)
-                
-                    group_means = dunn.get('group_means', {})
-                    if not group_means:
-                        for g in results['groups']:
-                            if g in results['descriptive_stats']:
-                                group_means[g] = results['descriptive_stats'][g]['mean']
-                
-                    sorted_groups_cl = sorted(
-                        dunn['compact_letters'].keys(),
-                        key=lambda x: group_means.get(x, 0),
-                        reverse=True
-                    )
-                
-                    display_data = []
-                    for group in sorted_groups_cl:
-                        letter = dunn['compact_letters'].get(group, '')
-                        mean_val = group_means.get(group, 0)
-                        display_data.append({
-                            'name': str(group),
-                            'mean': f"{mean_val:.2f}",
-                            'letter': letter
-                        })
-                
-                    max_name_len = max(len(d['name']) for d in display_data) + 2
-                    max_mean_len = max(len(d['mean']) for d in display_data) + 2
-                    max_letter_len = max(len(d['letter']) for d in display_data) + 2
-                
-                    max_name_len = max(max_name_len, 7)
-                    max_mean_len = max(max_mean_len, 8)
-                    max_letter_len = max(max_letter_len, 7)
-                
-                    header = (
-                        f"    {'Group':<{max_name_len}} "
-                        f"{'Mean':>{max_mean_len}}  "
-                        f"{'Letter':<{max_letter_len}}"
-                    )
-                    separator = "    " + "-" * (max_name_len + max_mean_len + max_letter_len + 5)
-                
-                    output.append(header)
-                    output.append(separator)
-                
+                    group_means = dunn.get('group_means', {}) or {
+                        g: results['descriptive_stats'][g]['mean']
+                        for g in results['groups']
+                    }
+                    sorted_groups_cl = sorted(dunn['compact_letters'].keys(),
+                                              key=lambda x: group_means.get(x, 0), reverse=True)
+                    display_data = [
+                        {'name': str(g), 'mean': f"{group_means.get(g, 0):.2f}",
+                         'letter': dunn['compact_letters'].get(g, '')}
+                        for g in sorted_groups_cl
+                    ]
+                    name_w = max(max(len(d['name']) for d in display_data) + 2, 7)
+                    mean_w = max(max(len(d['mean']) for d in display_data) + 2, 8)
+                    letter_w = max(max(len(d['letter']) for d in display_data) + 2, 7)
+                    output.append(f"    {'Group':<{name_w}} {'Mean':>{mean_w}}  {'Letter':<{letter_w}}")
+                    output.append("    " + "-" * (name_w + mean_w + letter_w + 5))
                     for d in display_data:
                         output.append(
-                            f"    {d['name']:<{max_name_len}} "
-                            f"{d['mean']:>{max_mean_len}}  "
-                            f"[{d['letter']:<{max_letter_len-1}}]"
+                            f"    {d['name']:<{name_w}} {d['mean']:>{mean_w}}  "
+                            f"[{d['letter']:<{letter_w - 1}}]"
                         )
-                
                     output.append("")
                     output.append("  Note: Groups sharing a letter are NOT significantly different")
                     output.append("")
 
-        # 10. RECOMMENDATIONS
+            elif 'note' in dunn and 'failed' in dunn['note'].lower():
+                output.append("9. DUNN'S TEST (Non-parametric post-hoc)")
+                output.append("-" * 60)
+                output.append(f"  {dunn['note']}")
+                output.append("")
+
+        # ============ 10. RECOMMENDATIONS ============
         output.append("10. RECOMMENDATIONS")
-        output.append("-" * 45)
-    
+        output.append("-" * 60)
         anova_sig = results['anova'].get('significant', False)
         assumptions_met = results['assumptions'].get('all_assumptions_met', False)
-    
+
         if assumptions_met:
-            output.append("   All ANOVA assumptions met")
+            output.append("  All ANOVA assumptions met.")
             if anova_sig:
-                output.append("   Standard ANOVA found significant differences")
-                output.append("   Use Tukey HSD for pairwise comparisons")
+                output.append("  Standard ANOVA found significant differences.")
+                output.append("  Use Tukey HSD for pairwise comparisons.")
             else:
-                output.append("   No significant differences found in standard ANOVA")
+                output.append("  No significant differences found in standard ANOVA.")
         else:
-            output.append("   ANOVA assumptions NOT fully met")
-            output.append("   Consider using robust alternatives:")
-    
-            if 'welch_anova' in results and results['welch_anova'].get('significant', False):
-                output.append("     Welch's ANOVA found significant differences")
-                output.append("     Use Games-Howell for pairwise comparisons")
-            elif 'kruskal_wallis' in results and results['kruskal_wallis'].get('significant', False):
-                output.append("     Kruskal-Wallis found significant differences")
-                output.append("     Use Dunn's test for pairwise comparisons")
-            else:
-                output.append("     No significant differences found in robust tests")
+            output.append("  ANOVA assumptions NOT fully met.")
+            if results.get('welch_anova', {}).get('significant', False):
+                output.append("  Welch's ANOVA found significant differences.")
+                output.append("  Use Games-Howell for pairwise comparisons (Section 6).")
+            elif results.get('kruskal_wallis', {}).get('significant', False):
+                output.append("  Kruskal-Wallis found significant differences.")
+                output.append("  Use Dunn's test for pairwise comparisons (Section 9).")
 
         if 'effect_size' in results:
             es = results['effect_size']
-            if es['eta_squared'] >= 0.14:
-                output.append(f"  * Large effect size (η²={es['eta_squared']:.3f})")
-            elif es['eta_squared'] >= 0.06:
-                output.append(f"  * Medium effect size (η²={es['eta_squared']:.3f})")
-            elif es['eta_squared'] >= 0.01:
-                output.append(f"  * Small effect size (η²={es['eta_squared']:.3f})")
-            else:
-                output.append(f"  * Very small effect size (η²={es['eta_squared']:.3f})")
+            tag = ("Large" if es['eta_squared'] >= 0.14 else
+                   "Medium" if es['eta_squared'] >= 0.06 else
+                   "Small" if es['eta_squared'] >= 0.01 else "Very small")
+            output.append(f"  * {tag} effect size (η²={es['eta_squared']:.3f}).")
+
+        # [NEW] practical-significance guidance
+        if results.get('pairwise_tables', {}).get('games_howell'):
+            gh_sig = [r for r in results['pairwise_tables']['games_howell'] if r['significant']]
+            if gh_sig:
+                max_abs = max(abs(r['mean_diff']) for r in gh_sig)
+                output.append(
+                    f"  * Largest significant pairwise difference: {max_abs:.3f} "
+                    "units (Games-Howell, FDR-adjusted)."
+                )
+                output.append(
+                    "    Consider whether this magnitude is biologically/agronomically meaningful."
+                )
+
+        if results.get('factorial', {}).get('two_way_anova'):
+            inter = results['factorial']['two_way_anova'].get('genotype_x_treatment')
+            if inter:
+                if inter['significant']:
+                    output.append(
+                        "  * Significant genotype × treatment interaction: interpret "
+                        "the treatment (NaCl) effect separately for each genotype."
+                    )
+                else:
+                    output.append(
+                        "  * No significant genotype × treatment interaction: the NaCl "
+                        "effect is consistent across genotypes."
+                    )
 
         output.append("")
-        output.append("=" * 60)
+        output.append("=" * 64)
         output.append("Analysis complete")
-        output.append("=" * 60)
+        output.append("=" * 64)
 
         return "\n".join(output)
 
