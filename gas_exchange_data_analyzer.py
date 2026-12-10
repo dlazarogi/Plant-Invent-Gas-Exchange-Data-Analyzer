@@ -23,6 +23,7 @@ import gc
 import shutil
 from openpyxl.styles import Font
 from scipy import stats
+from statsmodels.tools.sm_exceptions import ConvergenceWarning
 import statsmodels.api as sm
 from statsmodels.formula.api import ols, mixedlm
 from statsmodels.stats.multicomp import pairwise_tukeyhsd
@@ -4247,1927 +4248,1054 @@ class ANOVAAnalyzer:
 # ============================================
 
 class LLMAnalyzer:
-    """Handles Linear Mixed Model (LMM) analysis for batch data"""
-    
-    def __init__(self, parent_app):
+    """Fit and compare linear mixed-effects models for repeated-measures data."""
+
+    def __init__(self, parent_app=None):
         self.parent = parent_app
         self.analysis_results = {}
         self.model_fit = None
         self.lmm_results = {}
-        self.current_analysis_type = 'LMM'
-    
-    def detect_darkness_phases(self, df, radiation_col='absorbed_radiation', time_col='time_repeated'):
+        self.current_analysis_type = "LMM"
+
+    # ------------------------------------------------------------------
+    # Data preparation
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_columns(df, columns):
+        missing = [column for column in columns if column not in df.columns]
+        if missing:
+            raise ValueError(f"Missing required column(s): {missing}")
+
+    def detect_darkness_phases(
+        self,
+        df,
+        radiation_col="absorbed_radiation",
+        time_col="time_repeated",
+        line_col="Channel",
+        subject_col=None,
+        threshold=1e-6,
+        min_consecutive_points=2,
+    ):
         """
-        Detect light and dark phases in the data based on radiation levels.
-        Returns a DataFrame with a 'phase' column: 'light' or 'dark'
+        Label observations as light/dark.
+
+        Dark runs are detected separately for each line and, when supplied,
+        subject. Every observation in a qualifying consecutive run is marked.
         """
-        if df is None or len(df) == 0:
-            return df
-    
-        if radiation_col not in df.columns or time_col not in df.columns:
-            print(f"Warning: Required columns not found for darkness detection")
-            return df
-    
-        # Make a copy to avoid modifying original
-        df_copy = df.copy()
-    
-        # Initialize phase column
-        df_copy['phase'] = 'light'
-    
-        # Process each channel separately to detect darkness periods
-        for channel in df_copy['Channel'].unique():
-            channel_mask = df_copy['Channel'] == channel
-        
-            # Sort by time for this channel
-            channel_data = df_copy[channel_mask].sort_values(time_col)
-        
-            # Detect darkness (radiation <= threshold)
-            threshold = 1e-6
-            is_dark = channel_data[radiation_col] <= threshold
-        
-            if not is_dark.any():
-                continue
-        
-            # Find continuous dark periods
-            in_dark = False
-            dark_indices = []
-        
-            for idx, row in channel_data.iterrows():
-                if row[radiation_col] <= threshold and not in_dark:
-                    # Entering darkness
-                    in_dark = True
-                    dark_indices.append(idx)
-                elif row[radiation_col] > threshold and in_dark:
-                    # Exiting darkness
-                    in_dark = False
-        
-            # If still in darkness at the end
-            if in_dark and channel_data.iloc[-1][radiation_col] <= threshold:
-                dark_indices.append(channel_data.iloc[-1].name)
-        
-            # Mark dark periods with at least 2 consecutive points (to avoid single-point noise)
-            if len(dark_indices) > 1:
-                # Mark all points in dark periods
-                for idx in dark_indices:
-                    df_copy.loc[idx, 'phase'] = 'dark'
-    
-        # Add phase as a categorical variable
-        df_copy['phase'] = pd.Categorical(df_copy['phase'], categories=['light', 'dark'])
-    
-        print(f"Detected darkness phases: {df_copy['phase'].value_counts().to_dict()}")
-        return df_copy
-    
-    def prepare_balanced_lmm_data(self, df, metric='WUEi', time_col='time_repeated', 
-                             group_col='replicate', line_col='Channel', 
-                             detect_darkness=True):
-        """
-        Prepare balanced data for LMM analysis with optional darkness detection
-        """
-        if df is None or len(df) == 0:
-            return None
-
-        if metric not in df.columns:
-            print(f"Metric '{metric}' not found in data")
-            return None
-
-        # Detect darkness phases if requested
-        if detect_darkness and 'absorbed_radiation' in df.columns:
-            df_with_phases = self.detect_darkness_phases(df)
-        else:
-            df_with_phases = df.copy()
-            df_with_phases['phase'] = 'light'  # Default to light if no detection
-
-        # Create the LMM dataframe
-        lmm_df = pd.DataFrame({
-            'Response': df_with_phases[metric],
-            'Line': df_with_phases[line_col].astype(str),
-            'Time': df_with_phases[time_col],
-            'PlantID': df_with_phases[group_col].astype(str),
-            'Phase': df_with_phases['phase']  # Add phase column
-        })
-
-        # Remove NaN values
-        lmm_df = lmm_df.dropna()
-
-        # Ensure Time is numeric
-        lmm_df['Time'] = pd.to_numeric(lmm_df['Time'], errors='coerce')
-        lmm_df = lmm_df.dropna()
-
-        # ============ BALANCE THE DATA ============
-        # Find the minimum number of time points across all lines and phases
-        time_counts = lmm_df.groupby(['Line', 'Phase'])['Time'].nunique()
-        min_time_points = time_counts.min() if not time_counts.empty else 0
-        max_time_points = time_counts.max() if not time_counts.empty else 0
-
-        print(f"Time points per line: {time_counts.to_dict()}")
-        print(f"Min: {min_time_points}, Max: {max_time_points}")
-
-        if min_time_points < max_time_points and min_time_points > 0:
-            print(f" WARNING: Unbalanced data detected. Balancing to {min_time_points} time points per line per phase.")
-        
-            balanced_dfs = []
-            # For each line and phase combination, keep only common time points
-            for line in lmm_df['Line'].unique():
-                for phase in ['light', 'dark']:
-                    subset = lmm_df[(lmm_df['Line'] == line) & (lmm_df['Phase'] == phase)]
-                    if len(subset) > 0:
-                        # Keep first n time points
-                        sorted_times = sorted(subset['Time'].unique())
-                        keep_times = sorted_times[:min_time_points]
-                        subset = subset[subset['Time'].isin(keep_times)]
-                        balanced_dfs.append(subset)
-        
-            if balanced_dfs:
-                lmm_df = pd.concat(balanced_dfs, ignore_index=True)
-                print(f"Balanced data shape: {lmm_df.shape}")
-
-        # Convert Phase to categorical for modeling
-        lmm_df['Phase'] = pd.Categorical(lmm_df['Phase'], categories=['light', 'dark'])
-    
-        return lmm_df
-    
-    # Fixed: This method is now properly defined as a method of the LLMAnalyzer class
-    def prepare_data_for_lmm(self, df, metric='WUEi', time_col='time_repeated', 
-                             group_col='replicate', line_col='Channel'):
-        """
-        Prepare data for LMM analysis from batch data
-        Returns a DataFrame with required columns for mixed model
-        """
-        if df is None or len(df) == 0:
-            return None
-
-        if metric not in df.columns:
-            print(f"Metric '{metric}' not found in data")
-            return None
-
-        # Create a copy and ensure required columns exist
-        df_copy = df.copy()
-
-        # Ensure we have the required columns
-        if 'replicate' not in df_copy.columns:
-            if hasattr(self.parent, 'batch_file_paths') and self.parent.batch_file_paths:
-                pass
-            else:
-                df_copy['replicate'] = 'Rep1'
-
-        # Ensure time column exists
-        if time_col not in df_copy.columns:
-            if 'time_repeated' in df_copy.columns:
-                time_col = 'time_repeated'
-            else:
-                print(f"Time column not found")
-                return None
-
-        # Ensure line column exists (Channel)
-        if line_col not in df_copy.columns:
-            if 'Channel' in df_copy.columns:
-                line_col = 'Channel'
-            else:
-                print(f"Line column not found")
-                return None
-
-        # Clean and prepare the data
-        lmm_df = pd.DataFrame({
-            'Response': df_copy[metric],
-            'Line': df_copy[line_col].astype(str),
-            'Time': df_copy[time_col],
-            'PlantID': df_copy['replicate'].astype(str)
-        })
-
-        # Remove rows with NaN
-        lmm_df = lmm_df.dropna()
-
-        # Ensure Time is numeric
-        lmm_df['Time'] = pd.to_numeric(lmm_df['Time'], errors='coerce')
-
-        # Remove any remaining NaN
-        lmm_df = lmm_df.dropna()
-
-        # Ensure PlantID is string
-        lmm_df['PlantID'] = lmm_df['PlantID'].astype(str)
-
-        return lmm_df
-    
-    def run_linear_mixed_model(self, df, metric='WUEi', alpha=0.05):
-        """Run LMM analysis with automatic fallback for singular random effects"""
-        if df is None or len(df) == 0:
-            return {'error': 'No data provided'}
-
-        # Use balanced data preparation
-        lmm_df = self.prepare_balanced_lmm_data(df, metric)
-        if lmm_df is None or len(lmm_df) == 0:
-            return {'error': f'No valid data for {metric}'}
-
-        results = {
-            'metric': metric,
-            'n_observations': len(lmm_df),
-            'n_lines': lmm_df['Line'].nunique(),
-            'n_plants': lmm_df['PlantID'].nunique(),
-            'time_points': sorted(lmm_df['Time'].unique()),
-            'model_summary': {},
-            'fixed_effects': {},
-            'random_effects': {},
-            'posthoc': {},
-            'diagnostics': {},
-            'recommendations': [],
-            'analysis_type': 'LMM'
-        }
-
-        try:
-            from statsmodels.formula.api import mixedlm, ols
-            from statsmodels.stats.multicomp import pairwise_tukeyhsd
-            import scipy.stats as stats
-            import warnings
-            from statsmodels.tools.sm_exceptions import ConvergenceWarning
-        
-            # Suppress specific warnings during model fitting
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", category=UserWarning, module='statsmodels')
-                warnings.filterwarnings("ignore", category=ConvergenceWarning, module='statsmodels')
-            
-                print(f"\n=== FITTING LINEAR MIXED MODEL FOR {metric} ===")
-                print(f"Data shape: {lmm_df.shape}")
-                print(f"Lines: {lmm_df['Line'].unique().tolist()}")
-                print(f"Plants: {lmm_df['PlantID'].unique().tolist()}")
-                print(f"Time points: {lmm_df['Time'].unique().tolist()}")
-            
-                # Center time for better convergence
-                lmm_df['Time_centered'] = lmm_df['Time'] - lmm_df['Time'].mean()
-            
-                # ============ ATTEMPT FULL MIXED MODEL ============
-                model_fitted = False
-                result_full = None
-                use_ols = False
-            
-                # Try to fit the mixed model
-                try:
-                    model_full = mixedlm(
-                        "Response ~ C(Line) * Time_centered",
-                        data=lmm_df,
-                        groups=lmm_df["PlantID"],
-                        re_formula="~1"
-                    )
-                    result_full = model_full.fit(method='lbfgs', maxiter=1000, disp=False)
-                
-                    # Check if random effect variance is essentially zero
-                    if hasattr(result_full, 'cov_re') and len(result_full.cov_re) > 0:
-                        var_estimate = result_full.cov_re.iloc[0, 0]
-                        if var_estimate < 1e-6:
-                            print(f"Random effect variance is near zero ({var_estimate:.2e}). Falling back to OLS.")
-                            use_ols = True
-                        else:
-                            model_fitted = True
-                            results['model_full'] = result_full
-                            results['model_for_diagnostics'] = result_full
-                            print(f" Full mixed model fitted successfully")
-                            print(f"  Log-likelihood: {result_full.llf:.2f}")
-                    else:
-                        use_ols = True
-                    
-                except Exception as e:
-                    print(f" Mixed model failed: {e}")
-                    use_ols = True
-            
-                # ============ FALLBACK TO OLS IF NEEDED ============
-                if use_ols:
-                    print("Using OLS (Ordinary Least Squares) instead of mixed model.")
-                    results['analysis_type'] = 'OLS (fallback)'
-                
-                    try:
-                        model_ols = ols("Response ~ C(Line) * Time_centered", data=lmm_df).fit()
-                        results['model_full'] = model_ols
-                        results['model_for_diagnostics'] = model_ols
-                        results['model_summary']['full'] = str(model_ols.summary())
-                    
-                        # Extract fixed effects from OLS
-                        if hasattr(model_ols, 'params'):
-                            results['fixed_effects']['params'] = model_ols.params.to_dict()
-                        if hasattr(model_ols, 'bse'):
-                            results['fixed_effects']['bse'] = model_ols.bse.to_dict()
-                        if hasattr(model_ols, 'pvalues'):
-                            results['fixed_effects']['pvalues'] = model_ols.pvalues.to_dict()
-                    
-                        # Calculate F-statistics for main effects using ANOVA
-                        from statsmodels.stats.anova import anova_lm
-                        anova_table = anova_lm(model_ols, typ=2)
-                    
-                        # Extract Line effect
-                        if 'C(Line)' in anova_table.index:
-                            results['fixed_effects']['line_test'] = {
-                                'F_statistic': anova_table.loc['C(Line)', 'F'],
-                                'p_value': anova_table.loc['C(Line)', 'PR(>F)'],
-                                'df': anova_table.loc['C(Line)', 'df'],
-                                'df_resid': anova_table.loc['Residual', 'df'],
-                                'significant': anova_table.loc['C(Line)', 'PR(>F)'] < alpha
-                            }
-                    
-                        # Extract Time effect
-                        if 'Time_centered' in anova_table.index:
-                            results['fixed_effects']['time_test'] = {
-                                'F_statistic': anova_table.loc['Time_centered', 'F'],
-                                'p_value': anova_table.loc['Time_centered', 'PR(>F)'],
-                                'df': anova_table.loc['Time_centered', 'df'],
-                                'df_resid': anova_table.loc['Residual', 'df'],
-                                'significant': anova_table.loc['Time_centered', 'PR(>F)'] < alpha
-                            }
-                    
-                        # Extract Interaction effect
-                        if 'C(Line):Time_centered' in anova_table.index:
-                            results['fixed_effects']['interaction_test'] = {
-                                'F_statistic': anova_table.loc['C(Line):Time_centered', 'F'],
-                                'p_value': anova_table.loc['C(Line):Time_centered', 'PR(>F)'],
-                                'df': anova_table.loc['C(Line):Time_centered', 'df'],
-                                'df_resid': anova_table.loc['Residual', 'df'],
-                                'significant': anova_table.loc['C(Line):Time_centered', 'PR(>F)'] < alpha
-                            }
-                    
-                        results['random_effects']['note'] = 'OLS used (random effects were singular/near-zero)'
-                        model_fitted = True
-                        print(f" OLS model fitted successfully")
-                        print(f"  R-squared: {model_ols.rsquared:.4f}")
-                    
-                    except Exception as e2:
-                        print(f" OLS also failed: {e2}")
-                        return {'error': f'Model fitting failed: {str(e2)}'}
-            
-                # ============ POST-HOC COMPARISONS ============
-                if model_fitted:
-                    try:
-                        # Get data for post-hoc
-                        posthoc_data = lmm_df.copy()
-                    
-                        # Tukey HSD for Line effect
-                        tukey_overall = pairwise_tukeyhsd(
-                            endog=posthoc_data["Response"],
-                            groups=posthoc_data["Line"],
-                            alpha=alpha
-                        )
-                    
-                        # Extract results
-                        tukey_pairs = []
-                        if hasattr(tukey_overall, 'summary_frame'):
-                            summary_df = tukey_overall.summary_frame()
-                            for idx, row in summary_df.iterrows():
-                                tukey_pairs.append({
-                                    'group1': str(row['group1']),
-                                    'group2': str(row['group2']),
-                                    'meandiff': float(row['meandiff']),
-                                    'p_value': float(row['p-adj']),
-                                    'lower_ci': float(row['lower']),
-                                    'upper_ci': float(row['upper']),
-                                    'significant': bool(row['reject'])
-                                })
-                    
-                        results['posthoc']['overall_tukey'] = {
-                            'pairs': tukey_pairs,
-                            'alpha': alpha,
-                            'n_significant': sum(1 for p in tukey_pairs if p.get('significant', False))
-                        }
-                    
-                        # Generate compact letters
-                        if tukey_pairs:
-                            p_matrix = {}
-                            group_means = {}
-                        
-                            for line in posthoc_data['Line'].unique():
-                                group_means[line] = posthoc_data[posthoc_data['Line'] == line]['Response'].mean()
-                        
-                            for pair in tukey_pairs:
-                                key = tuple(sorted([pair['group1'], pair['group2']]))
-                                p_matrix[key] = pair['p_value']
-                        
-                            compact_letters = self.generate_compact_letters_for_llm(
-                                list(set([p['group1'] for p in tukey_pairs] + [p['group2'] for p in tukey_pairs])),
-                                p_matrix,
-                                group_means=group_means,
-                                alpha=alpha
-                            )
-                            results['posthoc']['compact_letters'] = compact_letters
-                        
-                    except Exception as e:
-                        print(f" Post-hoc comparisons failed: {e}")
-                        results['posthoc']['error'] = str(e)
-            
-                # ============ MODEL DIAGNOSTICS ============
-                if model_fitted and results.get('model_for_diagnostics') is not None:
-                    try:
-                        model = results['model_for_diagnostics']
-                    
-                        # Get residuals
-                        if hasattr(model, 'resid'):
-                            resid = model.resid
-                            results['diagnostics']['residuals'] = {
-                                'mean': float(resid.mean()),
-                                'std': float(resid.std()),
-                                'min': float(resid.min()),
-                                'max': float(resid.max()),
-                                'n': len(resid)
-                            }
-                            
-                            # Shapiro-Wilk test for normality
-                            if len(resid) >= 3 and len(resid) <= 5000:
-                                try:
-                                    shapiro_stat, shapiro_p = stats.shapiro(resid)
-                                    results['diagnostics']['shapiro_wilk'] = {
-                                        'statistic': shapiro_stat,
-                                        'p_value': shapiro_p,
-                                        'normal': shapiro_p > alpha,
-                                        'n': len(resid)
-                                    }
-                                    print(f"Shapiro-Wilk: W={shapiro_stat:.4f}, p={shapiro_p:.6f}")
-                                except Exception as e:
-                                    print(f" Shapiro-Wilk test failed: {e}")
-                                    results['diagnostics']['shapiro_wilk'] = {'note': str(e)}
-                    
-                        # Breusch-Pagan test for heteroscedasticity (only if model has exog)
-                        if hasattr(model, 'model') and hasattr(model.model, 'exog'):
-                            try:
-                                from statsmodels.stats.diagnostic import het_breuschpagan
-                                X = model.model.exog
-                                if X is not None and len(X) > 0 and len(X) == len(resid):
-                                    bp_test = het_breuschpagan(resid, X)
-                                    results['diagnostics']['breusch_pagan'] = {
-                                        'lm_statistic': float(bp_test[0]),
-                                        'p_value': float(bp_test[1]),
-                                        'homoscedastic': bp_test[1] > alpha
-                                    }
-                                    print(f"Breusch-Pagan: LM={bp_test[0]:.4f}, p={bp_test[1]:.6f}")
-                            except Exception as e:
-                                print(f" Breusch-Pagan test failed: {e}")
-                            
-                    except Exception as e:
-                        print(f" Diagnostics failed: {e}")
-                        results['diagnostics']['error'] = str(e)
-            
-                # ============ RECOMMENDATIONS ============
-                results['recommendations'] = self._generate_recommendations(results, alpha)
-            
-                # ============ STORE DATA FOR PLOTS ============
-                results['_lmm_data'] = lmm_df
-            
-                print("\n=== ANALYSIS COMPLETE ===")
-                return results
-            
-        except Exception as e:
-            print(f" LMM analysis failed: {e}")
-            traceback.print_exc()
-            return {'error': f'LMM analysis failed: {str(e)}'}
-    
-    def run_light_dark_lmm(self, df, metric='WUEi', alpha=0.05):
-        """
-        Run LMM analysis specifically for light-dark experiments
-        Includes phase-specific models and comparisons
-        """
-        if df is None or len(df) == 0:
-            return {'error': 'No data provided'}
-
-        # Prepare data with darkness detection
-        lmm_df = self.prepare_balanced_lmm_data(df, metric, detect_darkness=True)
-        if lmm_df is None or len(lmm_df) == 0:
-            return {'error': f'No valid data for {metric}'}
-
-        # Check if both light and dark phases exist
-        phases = lmm_df['Phase'].unique().tolist()
-        has_light = 'light' in phases
-        has_dark = 'dark' in phases
-    
-        print(f"Phases detected: {phases}")
-
-        # If only one phase, use standard LMM
-        if not has_dark:
-            print(" Only light phase detected. Using standard LMM instead of light-dark LMM.")
-            # Use standard LMM (which handles continuous light experiments)
-            results = self.run_linear_mixed_model(df, metric, alpha)
-            # Add note about light-dark detection
-            if 'note' not in results:
-                results['note'] = "Only light phase detected. Standard LMM used."
-            results['analysis_type'] = 'LMM (light only)'
-            return results
-          
-        results = {
-            'metric': metric,
-            'n_observations': len(lmm_df),
-            'n_lines': lmm_df['Line'].nunique(),
-            'n_plants': lmm_df['PlantID'].nunique(),
-            'time_points': sorted(lmm_df['Time'].unique()),
-            'phases': phases,
-            'has_light': has_light,
-            'has_dark': has_dark,
-            'model_summary': {},
-            'fixed_effects': {},
-            'random_effects': {},
-            'phase_effects': {},
-            'posthoc': {},
-            'diagnostics': {},
-            'recommendations': [],
-            'analysis_type': 'Light-Dark LMM'
-        }
-
-        try:
-            from statsmodels.formula.api import mixedlm, ols
-            from statsmodels.stats.multicomp import pairwise_tukeyhsd
-            import scipy.stats as stats
-            import warnings
-            from statsmodels.tools.sm_exceptions import ConvergenceWarning
-        
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", category=UserWarning, module='statsmodels')
-                warnings.filterwarnings("ignore", category=ConvergenceWarning, module='statsmodels')
-            
-                print(f"\n=== FITTING LIGHT-DARK LMM FOR {metric} ===")
-                print(f"Data shape: {lmm_df.shape}")
-                print(f"Lines: {lmm_df['Line'].unique().tolist()}")
-                print(f"Phases: {phases}")
-            
-                # Center time for better convergence
-                lmm_df['Time_centered'] = lmm_df['Time'] - lmm_df['Time'].mean()
-            
-                model_fitted = False
-                use_ols = False
-                best_model = None
-            
-                # ============ TRY FULL MIXED MODEL ============
-                try:
-                    model_full = mixedlm(
-                        "Response ~ C(Line) * C(Phase) + Time_centered",
-                        data=lmm_df,
-                        groups=lmm_df["PlantID"],
-                        re_formula="~1"
-                    )
-                    result_full = model_full.fit(method='lbfgs', maxiter=1000, disp=False)
-                
-                    # Check if random effect variance is near zero
-                    if hasattr(result_full, 'cov_re') and len(result_full.cov_re) > 0:
-                        var_estimate = result_full.cov_re.iloc[0, 0]
-                        if var_estimate < 1e-6:
-                            print(f"Random effect variance is near zero ({var_estimate:.2e}). Using OLS.")
-                            use_ols = True
-                        else:
-                            model_fitted = True
-                            best_model = result_full
-                            results['model_full'] = result_full
-                            results['model_for_diagnostics'] = result_full
-                            results['model_summary']['full'] = str(result_full.summary())
-                            print(f" Full mixed model fitted successfully")
-                    else:
-                        use_ols = True
-                    
-                except Exception as e:
-                    print(f" Full mixed model failed: {e}")
-                    use_ols = True
-            
-                # ============ FALLBACK TO OLS ============
-                if use_ols:
-                    print("Using OLS (Ordinary Least Squares) for light-dark analysis.")
-                    results['analysis_type'] = 'Light-Dark OLS (fallback)'
-                
-                    try:
-                        model_ols = ols("Response ~ C(Line) * C(Phase) + Time_centered", data=lmm_df).fit()
-                        best_model = model_ols
-                        results['model_for_diagnostics'] = model_ols
-                        results['model_summary']['full'] = str(model_ols.summary())
-                    
-                        # Extract effects using ANOVA
-                        from statsmodels.stats.anova import anova_lm
-                        anova_table = anova_lm(model_ols, typ=2)
-                    
-                        # Phase effect
-                        if 'C(Phase)' in anova_table.index:
-                            results['fixed_effects']['phase_test'] = {
-                                'F_statistic': anova_table.loc['C(Phase)', 'F'],
-                                'p_value': anova_table.loc['C(Phase)', 'PR(>F)'],
-                                'df': anova_table.loc['C(Phase)', 'df'],
-                                'df_resid': anova_table.loc['Residual', 'df'],
-                                'significant': anova_table.loc['C(Phase)', 'PR(>F)'] < alpha
-                            }
-                    
-                        # Line effect
-                        if 'C(Line)' in anova_table.index:
-                            results['fixed_effects']['line_test'] = {
-                                'F_statistic': anova_table.loc['C(Line)', 'F'],
-                                'p_value': anova_table.loc['C(Line)', 'PR(>F)'],
-                                'df': anova_table.loc['C(Line)', 'df'],
-                                'df_resid': anova_table.loc['Residual', 'df'],
-                                'significant': anova_table.loc['C(Line)', 'PR(>F)'] < alpha
-                            }
-                    
-                        # Interaction effect
-                        if 'C(Line):C(Phase)' in anova_table.index:
-                            results['fixed_effects']['line_phase_interaction'] = {
-                                'F_statistic': anova_table.loc['C(Line):C(Phase)', 'F'],
-                                'p_value': anova_table.loc['C(Line):C(Phase)', 'PR(>F)'],
-                                'df': anova_table.loc['C(Line):C(Phase)', 'df'],
-                                'df_resid': anova_table.loc['Residual', 'df'],
-                                'significant': anova_table.loc['C(Line):C(Phase)', 'PR(>F)'] < alpha
-                            }
-                    
-                        # Phase × Time interaction
-                        if 'Time_centered' in anova_table.index:
-                            results['fixed_effects']['phase_time_interaction'] = {
-                                'F_statistic': anova_table.loc['Time_centered', 'F'],
-                                'p_value': anova_table.loc['Time_centered', 'PR(>F)'],
-                                'df': anova_table.loc['Time_centered', 'df'],
-                                'df_resid': anova_table.loc['Residual', 'df'],
-                                'significant': anova_table.loc['Time_centered', 'PR(>F)'] < alpha
-                            }
-                    
-                        results['random_effects']['note'] = 'OLS used (random effects were singular/near-zero)'
-                        model_fitted = True
-                        print(f" OLS model fitted successfully")
-                        print(f"  R-squared: {model_ols.rsquared:.4f}")
-                    
-                    except Exception as e2:
-                        print(f" OLS also failed: {e2}")
-                        return {'error': f'Model fitting failed: {str(e2)}'}
-            
-                # ============ PHASE COMPARISONS ============
-                if model_fitted:
-                    try:
-                        phase_comparisons = []
-                        for line in lmm_df['Line'].unique():
-                            light_mean = lmm_df[(lmm_df['Line'] == line) & (lmm_df['Phase'] == 'light')]['Response'].mean()
-                            dark_mean = lmm_df[(lmm_df['Line'] == line) & (lmm_df['Phase'] == 'dark')]['Response'].mean()
-                            diff = light_mean - dark_mean
-                            phase_comparisons.append({
-                                'Line': line,
-                                'Light_mean': light_mean,
-                                'Dark_mean': dark_mean,
-                                'Difference': diff,
-                                'Relative_change': (diff / dark_mean * 100) if dark_mean != 0 else np.nan
-                            })
-                        results['phase_comparisons'] = phase_comparisons
-                    except Exception as e:
-                        print(f" Phase comparisons failed: {e}")
-                
-                    # ============ POST-HOC FOR EACH PHASE ============
-                    for phase in ['light', 'dark']:
-                        phase_data = lmm_df[lmm_df['Phase'] == phase]
-                        if len(phase_data) > 1 and len(phase_data['Line'].unique()) > 1:
-                            try:
-                                tukey_phase = pairwise_tukeyhsd(
-                                    endog=phase_data["Response"],
-                                    groups=phase_data["Line"],
-                                    alpha=alpha
-                                )
-                                tukey_pairs = []
-                                if hasattr(tukey_phase, 'summary_frame'):
-                                    summary_df = tukey_phase.summary_frame()
-                                    for idx, row in summary_df.iterrows():
-                                        tukey_pairs.append({
-                                            'group1': str(row['group1']),
-                                            'group2': str(row['group2']),
-                                            'meandiff': float(row['meandiff']),
-                                            'p_value': float(row['p-adj']),
-                                            'lower_ci': float(row['lower']),
-                                            'upper_ci': float(row['upper']),
-                                            'significant': bool(row['reject'])
-                                        })
-                            
-                                results['posthoc'][f'{phase}_phase_tukey'] = {
-                                    'pairs': tukey_pairs,
-                                    'alpha': alpha,
-                                    'n_significant': sum(1 for p in tukey_pairs if p.get('significant', False))
-                                }
-                            except Exception as e:
-                                print(f" Tukey for {phase} phase failed: {e}")
-                
-                    # ============ DIAGNOSTICS ============
-                    if best_model is not None and hasattr(best_model, 'resid'):
-                        try:
-                            resid = best_model.resid
-                            results['diagnostics']['residuals'] = {
-                                'mean': float(resid.mean()),
-                                'std': float(resid.std()),
-                                'min': float(resid.min()),
-                                'max': float(resid.max()),
-                                'n': len(resid)
-                            }
-                        
-                            if len(resid) >= 3 and len(resid) <= 5000:
-                                try:
-                                    shapiro_stat, shapiro_p = stats.shapiro(resid)
-                                    results['diagnostics']['shapiro_wilk'] = {
-                                        'statistic': shapiro_stat,
-                                        'p_value': shapiro_p,
-                                        'normal': shapiro_p > alpha,
-                                        'n': len(resid)
-                                    }
-                                    print(f"Shapiro-Wilk: W={shapiro_stat:.4f}, p={shapiro_p:.6f}")
-                                except Exception as e:
-                                    print(f" Shapiro-Wilk test failed: {e}")
-                        except Exception as e:
-                            print(f" Diagnostics failed: {e}")
-                
-                    # ============ RECOMMENDATIONS ============
-                    results['recommendations'] = self._generate_light_dark_recommendations(results, alpha)
-                
-                    # ============ STORE DATA FOR PLOTS ============
-                    results['_lmm_data'] = lmm_df
-                
-                print("\n=== LIGHT-DARK LMM ANALYSIS COMPLETE ===")
-                return results
-
-        except Exception as e:
-            print(f" LMM analysis failed: {e}")
-            traceback.print_exc()
-            return {'error': f'LMM analysis failed: {str(e)}'}
-
-    def _extract_tukey_pairs(self, tukey_result):
-        """Helper to extract pairs from Tukey result"""
-        pairs = []
-        if hasattr(tukey_result, 'summary_frame'):
-            summary_df = tukey_result.summary_frame()
-            for idx, row in summary_df.iterrows():
-                pairs.append({
-                    'group1': str(row['group1']),
-                    'group2': str(row['group2']),
-                    'meandiff': float(row['meandiff']),
-                    'p_value': float(row['p-adj']),
-                    'lower_ci': float(row['lower']),
-                    'upper_ci': float(row['upper']),
-                    'significant': bool(row['reject'])
-                })
-        return pairs
-
-    def _generate_light_dark_recommendations(self, results, alpha):
-        """Generate recommendations specific to light-dark experiments"""
-        recommendations = []
-    
-        if 'error' in results:
-            return [f"Analysis failed: {results['error']}"]
-    
-        recommendations.append("LIGHT-DARK EXPERIMENT ANALYSIS SUMMARY")
-        recommendations.append("=" * 50)
-        recommendations.append("")
-    
-        # Phase test
-        phase_test = results.get('fixed_effects', {}).get('phase_test', {})
-        if phase_test:
-            if phase_test.get('significant', False):
-                recommendations.append(f" SIGNIFICANT Phase effect (p={phase_test.get('p_value', 1):.4f})")
-                recommendations.append("   Light and dark phases show different responses")
-            else:
-                recommendations.append(f" No significant Phase effect (p={phase_test.get('p_value', 1):.4f})")
-                recommendations.append("   Light and dark phases show similar responses")
-    
-        # Line × Phase interaction
-        interaction = results.get('fixed_effects', {}).get('line_phase_interaction', {})
-        if interaction:
-            if interaction.get('significant', False):
-                recommendations.append(f" Significant Line × Phase interaction (p={interaction.get('p_value', 1):.4f})")
-                recommendations.append("   Lines respond differently to light/dark transitions")
-            else:
-                recommendations.append(f" No significant Line × Phase interaction (p={interaction.get('p_value', 1):.4f})")
-                recommendations.append("   Lines show consistent response pattern across phases")
-    
-        # Phase × Time interaction
-        phase_time = results.get('fixed_effects', {}).get('phase_time_interaction', {})
-        if phase_time:
-            if phase_time.get('significant', False):
-                recommendations.append(f" Significant Phase × Time interaction (p={phase_time.get('p_value', 1):.4f})")
-                recommendations.append("   The time course differs between light and dark phases")
-            else:
-                recommendations.append(f" No significant Phase × Time interaction (p={phase_time.get('p_value', 1):.4f})")
-                recommendations.append("   Time course is similar between phases")
-    
-        # Phase comparisons
-        phase_comparisons = results.get('phase_comparisons', [])
-        if phase_comparisons:
-            recommendations.append("")
-            recommendations.append("PHASE COMPARISONS BY LINE:")
-            for comp in phase_comparisons:
-                diff = comp.get('Difference', 0)
-                rel_change = comp.get('Relative_change', 0)
-                recommendations.append(f"  * {comp['Line']}: Light={comp.get('Light_mean', 0):.3f}, Dark={comp.get('Dark_mean', 0):.3f}")
-                recommendations.append(f"    Difference: {diff:.3f} ({rel_change:.1f}% change)")
-    
-        # Phase-specific recommendations
-        recommendations.append("")
-        recommendations.append("RECOMMENDATIONS:")
-    
-        light_phase = results.get('phase_effects', {}).get('light', {})
-        dark_phase = results.get('phase_effects', {}).get('dark', {})
-    
-        if 'error' not in light_phase and 'error' not in dark_phase:
-            recommendations.append("  * Consider analyzing light and dark phases separately")
-            recommendations.append("  * Use phase-specific post-hoc comparisons for detailed line differences")
-        
-            if phase_test.get('significant', False):
-                recommendations.append("  * The phase effect is significant - interpret line differences within each phase")
-        
-            if interaction.get('significant', False):
-                recommendations.append("  * The Line×Phase interaction suggests different rankings between phases")
-                recommendations.append("   Compare line rankings in light vs dark phases")
-    
-        return recommendations
-    
-    def generate_compact_letters_for_llm(self, groups, p_value_matrix, group_means=None, alpha=0.05):
-        """
-        Generate compact letter display for LLM analysis.
-        Uses the same algorithm as ANOVA for consistency.
-        """
-        n_groups = len(groups)
-        if n_groups == 0:
-            return {}
-        if n_groups == 1:
-            return {groups[0]: 'a'}
-    
-        # Build significance matrix
-        sig_matrix = np.zeros((n_groups, n_groups), dtype=bool)
-        for i, g1 in enumerate(groups):
-            for j, g2 in enumerate(groups):
-                if i < j:
-                    key = tuple(sorted([str(g1), str(g2)]))
-                    if key in p_value_matrix:
-                        sig_matrix[i, j] = p_value_matrix[key] < alpha
-                        sig_matrix[j, i] = sig_matrix[i, j]
-    
-        # Sort groups by mean (descending) if available
-        if group_means:
-            sorted_indices = sorted(range(n_groups), 
-                                   key=lambda i: group_means.get(groups[i], 0), 
-                                   reverse=True)
-        else:
-            sorted_indices = list(range(n_groups))
-    
-        # Initialize letters
-        letters = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 
-                   'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't']
-        group_letters = {}
-        letter_groups = {}
-        used_letters = []
-    
-        # For each group (in descending order of mean)
-        for idx in sorted_indices:
-            group_name = groups[idx]
-        
-            # Find compatible letters
-            compatible_letters = []
-            for letter in used_letters:
-                is_compatible = True
-                for existing_group in letter_groups.get(letter, []):
-                    existing_idx = groups.index(existing_group)
-                    if sig_matrix[idx, existing_idx]:
-                        is_compatible = False
-                        break
-                if is_compatible:
-                    compatible_letters.append(letter)
-        
-            if compatible_letters:
-                assigned_letter = compatible_letters[0]
-                group_letters[group_name] = assigned_letter
-                if assigned_letter not in letter_groups:
-                    letter_groups[assigned_letter] = []
-                letter_groups[assigned_letter].append(group_name)
-            else:
-                new_letter = letters[len(used_letters)]
-                used_letters.append(new_letter)
-                letter_groups[new_letter] = [group_name]
-                group_letters[group_name] = new_letter
-    
-        # Compact the letters
-        unique_letters = sorted(set(group_letters.values()))
-        letter_map = {old: letters[i] for i, old in enumerate(unique_letters)}
-        for group in group_letters:
-            group_letters[group] = letter_map[group_letters[group]]
-    
-        return group_letters
-    
-    def _generate_recommendations(self, results, alpha):
-        """Generate recommendations based on LMM results"""
-        recommendations = []
-        
-        if 'error' in results:
-            return [f"Analysis failed: {results['error']}"]
-        
-        # Check fixed effects
-        line_test = results.get('fixed_effects', {}).get('line_test', {})
-        time_test = results.get('fixed_effects', {}).get('time_test', {})
-        interaction_test = results.get('fixed_effects', {}).get('interaction_test', {})
-        
-        if line_test.get('significant', False):
-            recommendations.append(f" Significant Line effect (p={line_test.get('p_value', 1):.4f}) - Lines differ in {results['metric']}")
-        else:
-            recommendations.append(f" No significant Line effect (p={line_test.get('p_value', 1):.4f}) - Lines show similar {results['metric']}")
-        
-        if time_test.get('significant', False):
-            recommendations.append(f" Significant Time effect (p={time_test.get('p_value', 1):.4f}) - {results['metric']} changes over time")
-        else:
-            recommendations.append(f" No significant Time effect (p={time_test.get('p_value', 1):.4f}) - {results['metric']} stable over time")
-        
-        if interaction_test.get('significant', False):
-            recommendations.append(f" Significant Line × Time interaction (p={interaction_test.get('p_value', 1):.4f}) - Lines respond differently over time")
-            recommendations.append("   Use time-specific pairwise comparisons")
-        
-        # Random effects
-        random_int_test = results.get('random_effects', {}).get('random_intercept_test', {})
-        if random_int_test.get('significant', False):
-            recommendations.append(f" Random intercept needed - Individual plants vary (p={random_int_test.get('p_value', 1):.4f})")
-            recommendations.append("   Mixed model is appropriate for this data")
-        
-        random_slope_test = results.get('random_effects', {}).get('random_slope_test', {})
-        if random_slope_test.get('significant', False):
-            recommendations.append(f" Random slope improves fit (p={random_slope_test.get('p_value', 1):.4f})")
-            recommendations.append("   Plants show different trajectories over time")
-        
-        # Diagnostics
-        shapiro = results.get('diagnostics', {}).get('shapiro_wilk', {})
-        if shapiro and 'note' not in shapiro:
-            if shapiro.get('normal', False):
-                recommendations.append(f" Residuals normal (Shapiro p={shapiro.get('p_value', 1):.4f})")
-            else:
-                recommendations.append(f" Residuals NOT normal (Shapiro p={shapiro.get('p_value', 1):.4f})")
-                recommendations.append("   Consider transformation or robust methods")
-        
-        bp_test = results.get('diagnostics', {}).get('breusch_pagan', {})
-        if bp_test:
-            if bp_test.get('homoscedastic', True):
-                recommendations.append(f" Homoscedastic residuals (BP p={bp_test.get('p_value', 1):.4f})")
-            else:
-                recommendations.append(f" Heteroscedastic residuals (BP p={bp_test.get('p_value', 1):.4f})")
-                recommendations.append("   Consider robust standard errors")
-        
-        # Summary recommendations
-        recommendations.append("")
-        recommendations.append("SUMMARY RECOMMENDATIONS:")
-        
-        if line_test.get('significant', False) and time_test.get('significant', False):
-            recommendations.append("  * Both Line and Time effects are significant")
-            if interaction_test.get('significant', False):
-                recommendations.append("  * Use time-specific comparisons to understand interaction")
-            else:
-                recommendations.append("  * Main effects can be interpreted independently")
-        elif line_test.get('significant', False):
-            recommendations.append("  * Line effect significant, but no time effect")
-            recommendations.append("  * Differences between lines are stable over time")
-        elif time_test.get('significant', False):
-            recommendations.append("  * Time effect significant, but no line effect")
-            recommendations.append("  * All lines change similarly over time")
-        else:
-            recommendations.append("  * No significant fixed effects detected")
-        
-        return recommendations
-    
-    def format_results_for_display(self, results):
-        """Format LMM results with consistent display"""
-        if 'error' in results:
-            return f"Error: {results['error']}"
-        
-        output = []
-        output.append("=" * 70)
-        output.append(f"LINEAR MIXED MODEL ANALYSIS: {results['metric']}")
-        output.append("=" * 70)
-        output.append("")
-        
-        # Data summary
-        output.append("1. DATA SUMMARY")
-        output.append("-" * 50)
-        output.append(f"  Observations: {results.get('n_observations', 0)}")
-        output.append(f"  Lines: {results.get('n_lines', 0)}")
-        output.append(f"  Plants (replicates): {results.get('n_plants', 0)}")
-        output.append(f"  Time points: {results.get('time_points', [])}")
-        output.append("")
-        
-        # Fixed Effects Tests
-        output.append("2. FIXED EFFECTS TESTS (Likelihood Ratio Tests)")
-        output.append("-" * 50)
-        
-        line_test = results.get('fixed_effects', {}).get('line_test', {})
-        if 'error' not in line_test:
-            output.append(f"  Line effect:")
-            output.append(f"    LR statistic: {line_test.get('LR_statistic', 0):.4f}")
-            output.append(f"    p-value: {line_test.get('p_value', 1):.6f}")
-            output.append(f"    Significant at α=0.05: {' Yes' if line_test.get('significant', False) else ' No'}")
-        
-        time_test = results.get('fixed_effects', {}).get('time_test', {})
-        if 'error' not in time_test:
-            output.append(f"  Time effect:")
-            output.append(f"    LR statistic: {time_test.get('LR_statistic', 0):.4f}")
-            output.append(f"    p-value: {time_test.get('p_value', 1):.6f}")
-            output.append(f"    Significant at α=0.05: {' Yes' if time_test.get('significant', False) else ' No'}")
-        
-        interaction_test = results.get('fixed_effects', {}).get('interaction_test', {})
-        if 'error' not in interaction_test and interaction_test:
-            output.append(f"  Line × Time interaction:")
-            output.append(f"    LR statistic: {interaction_test.get('LR_statistic', 0):.4f}")
-            output.append(f"    p-value: {interaction_test.get('p_value', 1):.6f}")
-            output.append(f"    Significant at α=0.05: {' Yes' if interaction_test.get('significant', False) else ' No'}")
-        output.append("")
-        
-        # Random Effects
-        output.append("3. RANDOM EFFECTS")
-        output.append("-" * 50)
-        
-        random_int_test = results.get('random_effects', {}).get('random_intercept_test', {})
-        if 'error' not in random_int_test and random_int_test:
-            output.append(f"  Random intercept test (vs OLS):")
-            output.append(f"    LR statistic: {random_int_test.get('LR_statistic', 0):.4f}")
-            output.append(f"    p-value: {random_int_test.get('p_value', 1):.6f}")
-            output.append(f"    Interpretation: {random_int_test.get('interpretation', 'N/A')}")
-            output.append(f"    Full model LLF: {random_int_test.get('model_llf_full', 'N/A'):.2f}")
-            output.append(f"    OLS model LLF: {random_int_test.get('model_llf_no_random', 'N/A'):.2f}")
-        
-        random_slope_test = results.get('random_effects', {}).get('random_slope_test', {})
-        if 'error' not in random_slope_test and random_slope_test:
-            output.append(f"  Random slope test (vs random intercept):")
-            output.append(f"    LR statistic: {random_slope_test.get('LR_statistic', 0):.4f}")
-            output.append(f"    p-value: {random_slope_test.get('p_value', 1):.6f}")
-            output.append(f"    Interpretation: {random_slope_test.get('interpretation', 'N/A')}")
-        output.append("")
-        
-        # Model Parameters
-        output.append("4. MODEL PARAMETERS")
-        output.append("-" * 50)
-        if 'model_params' in results and results['model_params']:
-            for param in results['model_params']:
-                sig = '' if param.get('significant', False) else ''
-                output.append(f"  {param['name']}: {param['value']:.4f} (SE={param.get('bse', 0):.4f}, p={param.get('pvalue', 1):.4f}) {sig}")
-        else:
-            output.append("  No model parameters available")
-        output.append("")
-        
-        # Post-hoc Comparisons
-        output.append("5. POST-HOC COMPARISONS (Tukey HSD)")
-        output.append("-" * 50)
-        
-        overall_tukey = results.get('posthoc', {}).get('overall_tukey', {})
-        if overall_tukey:
-            pairs = overall_tukey.get('pairs', [])
-            output.append(f"  Overall Line comparisons:")
-            output.append(f"    Total pairs: {len(pairs)}")
-            output.append(f"    Significant pairs: {overall_tukey.get('n_significant', 0)}")
-            output.append("")
-            
-            # Display compact letters if available
-            if 'compact_letters' in results.get('posthoc', {}):
-                output.append("  Compact Letter Display:")
-                output.append("  " + "-" * 35)
-                compact_letters = results['posthoc']['compact_letters']
-                # Sort by mean if available
-                sorted_groups = sorted(compact_letters.keys())
-                output.append(f"    {'Group':<20} {'Letter':<10}")
-                output.append("    " + "-" * 30)
-                for group in sorted_groups:
-                    output.append(f"    {group:<20} [{compact_letters[group]}]")
-                output.append("")
-                output.append("  Note: Groups sharing a letter are NOT significantly different")
-                output.append("")
-            
-            # Show significant pairs
-            sig_pairs = [p for p in pairs if p.get('significant', False)]
-            if sig_pairs:
-                output.append("  Significant pairwise differences:")
-                for p in sig_pairs[:10]:
-                    output.append(f"    {p['group1']} vs {p['group2']}: diff={p['meandiff']:.4f}, p={p['p_value']:.4f}")
-                if len(sig_pairs) > 10:
-                    output.append(f"    ... and {len(sig_pairs) - 10} more significant pairs")
-            else:
-                output.append("  No significant pairwise differences found")
-        else:
-            output.append("  No post-hoc comparisons available")
-        output.append("")
-        
-        # Model Diagnostics
-        output.append("6. MODEL DIAGNOSTICS")
-        output.append("-" * 50)
-        
-        shapiro = results.get('diagnostics', {}).get('shapiro_wilk', {})
-        if shapiro:
-            if 'note' in shapiro:
-                output.append(f"  Residual normality (Shapiro-Wilk):")
-                output.append(f"    {shapiro['note']}")
-            else:
-                output.append(f"  Residual normality (Shapiro-Wilk):")
-                output.append(f"    W statistic: {shapiro.get('statistic', 0):.4f}")
-                output.append(f"    p-value: {shapiro.get('p_value', 1):.6f}")
-                output.append(f"    Normal: {' Yes' if shapiro.get('normal', False) else ' No'}")
-                output.append(f"    Sample size: {shapiro.get('n', 0)}")
-        
-        resid_stats = results.get('diagnostics', {}).get('residuals', {})
-        if resid_stats:
-            output.append(f"  Residual statistics:")
-            output.append(f"    Mean: {resid_stats.get('mean', 0):.4f}")
-            output.append(f"    Std: {resid_stats.get('std', 0):.4f}")
-            output.append(f"    Min: {resid_stats.get('min', 0):.4f}")
-            output.append(f"    Max: {resid_stats.get('max', 0):.4f}")
-            output.append(f"    N: {resid_stats.get('n', 0)}")
-        
-        bp_test = results.get('diagnostics', {}).get('breusch_pagan', {})
-        if bp_test:
-            output.append(f"  Homoscedasticity (Breusch-Pagan):")
-            output.append(f"    LM statistic: {bp_test.get('lm_statistic', 0):.4f}")
-            output.append(f"    p-value: {bp_test.get('p_value', 1):.6f}")
-            output.append(f"    Homoscedastic: {' Yes' if bp_test.get('homoscedastic', True) else ' No'}")
-        output.append("")
-        
-        # Recommendations
-        output.append("7. RECOMMENDATIONS")
-        output.append("-" * 50)
-        for rec in results.get('recommendations', []):
-            output.append(f"  {rec}")
-        output.append("")
-        
-        output.append("=" * 70)
-        output.append("Analysis complete")
-        output.append("=" * 70)
-        
-        return "\n".join(output)
-
-    def compare_lmm_models(self, df, metric='WUEi', alpha=0.05):
-        """
-        Compare nested LMM models to test significance of random effects and fixed effects.
-    
-        Models compared:
-        1. OLS (no random effects) - baseline
-        2. LMM with random intercept only
-        3. LMM with random intercept + random slope
-        4. LMM with full fixed effects (if applicable)
-    
-        Returns:
-            Dictionary with comparison results
-        """
-        if df is None or len(df) == 0:
-            return {'error': 'No data provided'}
-    
-        # Prepare data
-        lmm_df = self.prepare_balanced_lmm_data(df, metric)
-        if lmm_df is None or len(lmm_df) == 0:
-            return {'error': f'No valid data for {metric}'}
-    
-        # Create Time_centered column for better convergence
-        if 'Time' in lmm_df.columns:
-            time_mean = lmm_df['Time'].mean()
-            lmm_df['Time_centered'] = lmm_df['Time'] - time_mean
-            print(f"Created Time_centered column with mean={time_mean:.3f}")
-        elif 'time_repeated' in lmm_df.columns:
-            lmm_df['Time'] = lmm_df['time_repeated']
-            time_mean = lmm_df['Time'].mean()
-            lmm_df['Time_centered'] = lmm_df['Time'] - time_mean
-            print(f"Created Time_centered column from time_repeated with mean={time_mean:.3f}")
-        else:
-            return {'error': 'Time column not found in data'}
-    
-        results = {
-            'metric': metric,
-            'n_observations': len(lmm_df),
-            'n_subjects': lmm_df['PlantID'].nunique(),
-            'models': {},
-            'comparisons': {},
-            'best_model': None,
-            'recommendations': [],
-            'warnings': []  # Collect all warnings
-        }
-    
         import warnings
-        from statsmodels.formula.api import ols
+        if df is None or df.empty:
+            return df
+
+        required = [radiation_col, time_col, line_col]
+        if any(col not in df.columns for col in required):
+            warnings.warn(
+                f"Darkness detection skipped: required columns are {required}",
+                RuntimeWarning,
+            )
+            result = df.copy()
+            result["phase"] = pd.Categorical(
+                ["light"] * len(result), categories=["light", "dark"]
+            )
+            return result
+
+        result = df.copy()
+        result["phase"] = "light"
+        result["_original_order"] = np.arange(len(result))
+        result[radiation_col] = pd.to_numeric(
+            result[radiation_col], errors="coerce"
+        )
+        result[time_col] = pd.to_numeric(result[time_col], errors="coerce")
+
+        grouping = [line_col]
+        if subject_col and subject_col in result.columns:
+            grouping.append(subject_col)
+
+        for _, group in result.groupby(grouping, dropna=False, sort=False):
+            ordered = group.sort_values(
+                [time_col, "_original_order"], kind="stable"
+            )
+            dark_mask = (
+                ordered[radiation_col].notna()
+                & (ordered[radiation_col] <= threshold)
+            )
+
+            # Find contiguous runs in the ordered observations.
+            run_id = dark_mask.ne(dark_mask.shift(fill_value=False)).cumsum()
+            dark_runs = ordered.loc[dark_mask].groupby(run_id[dark_mask])
+
+            for _, run in dark_runs:
+                if len(run) >= min_consecutive_points:
+                    result.loc[run.index, "phase"] = "dark"
+
+        result.drop(columns=["_original_order"], inplace=True)
+        result["phase"] = pd.Categorical(
+            result["phase"], categories=["light", "dark"], ordered=False
+        )
+        return result
+
+    def _prepare_data(
+        self,
+        df,
+        metric,
+        time_col,
+        group_col,
+        line_col,
+        detect_darkness=False,
+        radiation_col="absorbed_radiation",
+        subject_col=None,
+    ):
+        if df is None or df.empty:
+            return None
+        required = [metric, time_col, group_col, line_col]
+        missing = [col for col in required if col not in df.columns]
+        if missing:
+            raise ValueError(f"Missing required column(s): {missing}")
+
+        working = df.copy()
+        if detect_darkness and radiation_col in working.columns:
+            working = self.detect_darkness_phases(
+                working,
+                radiation_col=radiation_col,
+                time_col=time_col,
+                line_col=line_col,
+                subject_col=group_col,
+            )
+        elif detect_darkness:
+            warnings.warn(
+                f"{radiation_col!r} is absent; all observations are labelled light.",
+                RuntimeWarning,
+            )
+            working["phase"] = "light"
+        else:
+            working["phase"] = "light"
+
+        working["Response"] = pd.to_numeric(working[metric], errors="coerce")
+        working["Time"] = pd.to_numeric(working[time_col], errors="coerce")
+        working["Line"] = working[line_col].astype("string")
+        working["_replicate"] = working[group_col].astype("string")
+
+        # A replicate label such as "1" commonly occurs in every line.
+        # Combining line + replicate prevents unrelated plants being grouped.
+        if subject_col and subject_col in working.columns:
+            working["PlantID"] = working[subject_col].astype("string")
+        else:
+            working["PlantID"] = (
+                working["Line"].astype(str)
+                + "::"
+                + working["_replicate"].astype(str)
+            )
+
+        # Keep the canonical output column name used by all model formulas.
+        working["Phase"] = working["phase"]
+        columns = ["Response", "Line", "Time", "PlantID", "Phase"]
+        prepared = working[columns].replace([np.inf, -np.inf], np.nan)
+        prepared = prepared.dropna(subset=columns).copy()
+        prepared["Line"] = prepared["Line"].astype(str)
+        prepared["PlantID"] = prepared["PlantID"].astype(str)
+        prepared["Phase"] = pd.Categorical(
+            prepared["Phase"], categories=["light", "dark"]
+        )
+
+        if prepared.empty:
+            return None
+
+        # A subject should belong to only one line for this grouping scheme.
+        line_counts = prepared.groupby("PlantID")["Line"].nunique()
+        if (line_counts > 1).any():
+            raise ValueError(
+                "At least one PlantID occurs in multiple Lines. Supply a "
+                "globally unique subject_col or correct the replicate IDs."
+            )
+
+        return prepared.reset_index(drop=True)
+
+    @staticmethod
+    def subject_structure_report(prepared_data):
+        """Return counts useful for checking the experimental unit definition."""
+        if prepared_data is None or prepared_data.empty:
+            return {"n_observations": 0, "n_subjects": 0, "subjects_per_line": {}}
+        counts = (
+            prepared_data.groupby("Line", observed=True)["PlantID"]
+            .nunique().astype(int).to_dict()
+        )
+        return {
+            "n_observations": int(len(prepared_data)),
+            "n_subjects": int(prepared_data["PlantID"].nunique()),
+            "subjects_per_line": counts,
+            "observations_per_subject_min": int(
+                prepared_data.groupby("PlantID").size().min()
+            ),
+            "observations_per_subject_max": int(
+                prepared_data.groupby("PlantID").size().max()
+            ),
+        }
+
+    def prepare_balanced_lmm_data(
+        self,
+        df,
+        metric="WUEi",
+        time_col="time_repeated",
+        group_col="replicate",
+        line_col="Channel",
+        detect_darkness=True,
+        subject_col=None,
+        balance=False,
+    ):
+        """
+        Prepare repeated-measures data.
+
+        By default, observations are NOT truncated to force balance: mixed
+        models can accommodate unequal numbers of observations. Set
+        balance=True only to retain exact time points shared by every
+        Line x Phase combination. This can discard substantial data.
+        """
+        import warnings
+        try:
+            prepared = self._prepare_data(
+                df, metric, time_col, group_col, line_col,
+                detect_darkness=detect_darkness,
+                subject_col=subject_col,
+            )
+        except (ValueError, KeyError) as exc:
+            warnings.warn(str(exc), RuntimeWarning)
+            return None
+
+        if prepared is None or prepared.empty:
+            return None
+
+        if balance:
+            combinations = [
+                set(g["Time"].unique())
+                for _, g in prepared.groupby(["Line", "Phase"], observed=True)
+            ]
+            if combinations:
+                common_times = set.intersection(*combinations)
+                prepared = prepared[prepared["Time"].isin(common_times)].copy()
+                if prepared.empty:
+                    warnings.warn(
+                        "No common time points across Line x Phase groups.",
+                        RuntimeWarning,
+                    )
+                    return None
+
+        prepared["Time_centered"] = (
+            prepared["Time"] - prepared["Time"].mean()
+        )
+        return prepared.reset_index(drop=True)
+
+    def prepare_data_for_lmm(
+        self,
+        df,
+        metric="WUEi",
+        time_col="time_repeated",
+        group_col="replicate",
+        line_col="Channel",
+        subject_col=None,
+    ):
+        """Prepare data for a standard repeated-measures LMM."""
+        return self.prepare_balanced_lmm_data(
+            df,
+            metric=metric,
+            time_col=time_col,
+            group_col=group_col,
+            line_col=line_col,
+            detect_darkness=False,
+            subject_col=subject_col,
+        )
+
+    # ------------------------------------------------------------------
+    # Model fitting and extraction
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _fit_mixed(formula, data, random_slope=False, reml=True):
+        # Local imports also support dynamic class loading by host applications.
+        import warnings
         from statsmodels.tools.sm_exceptions import ConvergenceWarning
-        import scipy.stats as stats
-    
-        # Track which models are valid for comparison
-        valid_models_for_comparison = []
-    
-        # Suppress convergence warnings for cleaner output
+        random_formula = "~Time_centered" if random_slope else "~1"
+        model = mixedlm(
+            formula,
+            data=data,
+            groups=data["PlantID"],
+            re_formula=random_formula,
+        )
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=ConvergenceWarning)
             warnings.filterwarnings("ignore", category=UserWarning)
-        
-            # ============================================================
-            # MODEL 1: OLS (No Random Effects) - Baseline
-            # ============================================================
-            try:
-                model_ols = ols("Response ~ C(Line) * Time_centered", data=lmm_df).fit()
-                results['models']['ols'] = {
-                    'model': model_ols,
-                    'log_likelihood': model_ols.llf,
-                    'aic': model_ols.aic,
-                    'bic': model_ols.bic,
-                    'n_params': len(model_ols.params),
-                    'r_squared': model_ols.rsquared,
-                    'adj_r_squared': model_ols.rsquared_adj,
-                    'description': 'OLS (no random effects)',
-                    'valid': True,
-                    'singular_fit': False,
-                    'warning': None
+            fitted = model.fit(
+                method="lbfgs", maxiter=2000, disp=False, reml=reml
+            )
+        if not np.isfinite(fitted.llf):
+            raise RuntimeError("Model returned a non-finite log-likelihood.")
+        return fitted
+
+    @staticmethod
+    def _term_tests(fitted):
+        """Extract joint Wald tests for fixed-effect formula terms."""
+        output = {}
+        try:
+            table = fitted.wald_test_terms(skip_single=False).table
+            for term, row in table.iterrows():
+                statistic = row.get("statistic", np.nan)
+                pvalue = row.get("pvalue", np.nan)
+                df_constraint = row.get("df_constraint", np.nan)
+                output[str(term)] = {
+                    "statistic": float(np.asarray(statistic).squeeze()),
+                    "p_value": float(np.asarray(pvalue).squeeze()),
+                    "df": float(np.asarray(df_constraint).squeeze())
+                    if pd.notna(df_constraint) else None,
                 }
-                valid_models_for_comparison.append('ols')
-                print(f" OLS model fitted: LLF={model_ols.llf:.2f}, AIC={model_ols.aic:.2f}, R²={model_ols.rsquared:.4f}")
-            except Exception as e:
-                print(f" OLS model failed: {e}")
-                results['models']['ols'] = {
-                    'error': str(e),
-                    'description': 'OLS (no random effects)',
-                    'valid': False,
-                    'singular_fit': False,
-                    'warning': f'Failed to fit: {str(e)}'
+        except Exception as exc:
+            output["_warning"] = str(exc)
+        return output
+
+    @staticmethod
+    def _fixed_coefficients(fitted):
+        result = {}
+        fe_names = list(getattr(fitted.model, "exog_names", []))
+        fe_params = fitted.fe_params
+        for name in fe_names:
+            if name in fe_params.index:
+                result[name] = {
+                    "estimate": float(fe_params[name]),
+                    "std_error": float(fitted.bse.get(name, np.nan)),
+                    "p_value": float(fitted.pvalues.get(name, np.nan)),
+                    "ci_lower": float(fitted.conf_int().loc[name, 0]),
+                    "ci_upper": float(fitted.conf_int().loc[name, 1]),
                 }
-                results['warnings'].append(f'OLS model failed: {str(e)}')
-        
-            # ============================================================
-            # MODEL 2: LMM with Random Intercept Only
-            # ============================================================
+        return result
+
+    @staticmethod
+    def _random_effect_summary(fitted):
+        cov = getattr(fitted, "cov_re", None)
+        if cov is None or cov.empty:
+            return {"note": "Random-effect covariance matrix unavailable."}
+        return {
+            "covariance_matrix": cov.to_dict(),
+            "variances": {
+                str(name): float(cov.loc[name, name]) for name in cov.index
+            },
+            "residual_variance": float(getattr(fitted, "scale", np.nan)),
+        }
+
+    @staticmethod
+    def _diagnostics(fitted, alpha=0.05):
+        diagnostics = {}
+        residuals = np.asarray(fitted.resid, dtype=float)
+        residuals = residuals[np.isfinite(residuals)]
+
+        if residuals.size:
+            diagnostics["residuals"] = {
+                "mean": float(np.mean(residuals)),
+                "std": float(np.std(residuals, ddof=1))
+                if residuals.size > 1 else 0.0,
+                "min": float(np.min(residuals)),
+                "max": float(np.max(residuals)),
+                "n": int(residuals.size),
+            }
+
+        if 3 <= residuals.size <= 5000:
             try:
-                model_ri = mixedlm(
-                    "Response ~ C(Line) * Time_centered",
-                    data=lmm_df,
-                    groups=lmm_df["PlantID"],
-                    re_formula="~1"
+                w, p = stats.shapiro(residuals)
+                diagnostics["shapiro_wilk"] = {
+                    "statistic": float(w),
+                    "p_value": float(p),
+                    "normality_not_rejected": bool(p >= alpha),
+                    "n": int(residuals.size),
+                    "caution": "Use Q-Q plots as well; this test is sample-size sensitive.",
+                }
+            except Exception as exc:
+                diagnostics["shapiro_wilk"] = {"error": str(exc)}
+
+        # Mixed-model residuals are conditional residuals; this is a basic
+        # diagnostic, not a complete assessment of the covariance structure.
+        try:
+            fitted_values = np.asarray(fitted.fittedvalues, dtype=float)
+            diagnostics["residual_fitted_correlation"] = float(
+                np.corrcoef(fitted_values, np.asarray(fitted.resid))[0, 1]
+            )
+        except Exception:
+            pass
+
+        diagnostics["note"] = (
+            "Inspect residual-versus-fitted and Q-Q plots, and assess "
+            "within-subject temporal correlation. Shapiro-Wilk alone is "
+            "not a sufficient model diagnostic."
+        )
+        return diagnostics
+
+    @staticmethod
+    def _tukey_exploratory(data, alpha=0.05):
+        """Raw-observation Tukey HSD, retained as an explicitly exploratory aid."""
+        if data["Line"].nunique() < 2:
+            return {"pairs": [], "note": "Fewer than two lines."}
+        try:
+            tukey = pairwise_tukeyhsd(
+                endog=data["Response"],
+                groups=data["Line"],
+                alpha=alpha,
+            )
+            frame = tukey.summary_frame()
+            pairs = []
+            for _, row in frame.iterrows():
+                pairs.append({
+                    "group1": str(row["group1"]),
+                    "group2": str(row["group2"]),
+                    "mean_difference": float(row["meandiff"]),
+                    "adjusted_p_value": float(row["p-adj"]),
+                    "ci_lower": float(row["lower"]),
+                    "ci_upper": float(row["upper"]),
+                    "significant": bool(row["reject"]),
+                })
+            return {
+                "pairs": pairs,
+                "alpha": alpha,
+                "method": "Tukey HSD on raw observations",
+                "warning": (
+                    "Exploratory only: ordinary Tukey HSD does not account "
+                    "for repeated observations within plants. Prefer "
+                    "model-based contrasts for confirmatory inference."
+                ),
+            }
+        except Exception as exc:
+            return {"pairs": [], "error": str(exc)}
+
+    def _fit_analysis(self, data, metric, formula, alpha, analysis_type):
+        if data is None or data.empty:
+            return {"error": f"No valid data for {metric}."}
+
+        result = {
+            "metric": metric,
+            "analysis_type": analysis_type,
+            "n_observations": int(len(data)),
+            "n_lines": int(data["Line"].nunique()),
+            "n_plants": int(data["PlantID"].nunique()),
+            "time_points": sorted(data["Time"].unique().tolist()),
+            "formula": formula,
+            "model_summary": {},
+            "fixed_effects": {},
+            "random_effects": {},
+            "posthoc": {},
+            "diagnostics": {},
+            "recommendations": [],
+            "warnings": [],
+            "_lmm_data": data.copy(),
+        }
+
+        try:
+            # ML (not REML) keeps likelihood/AIC/BIC comparisons coherent.
+            fitted = self._fit_mixed(formula, data, random_slope=False, reml=False)
+            self.model_fit = fitted
+            result["model_full"] = fitted
+            result["model_for_diagnostics"] = fitted
+            # Compatibility alias for host-app diagnostic plotters that look
+            # for a `models` mapping (as in compare_lmm_models results).
+            result["models"] = {
+                "random_intercept": {"model": fitted, "valid": True}
+            }
+            result["model_summary"]["full"] = str(fitted.summary())
+            result["log_likelihood"] = float(fitted.llf)
+            result["aic"] = float(fitted.aic)
+            result["bic"] = float(fitted.bic)
+            result["converged"] = bool(getattr(fitted, "converged", False))
+            result["fixed_effects"]["coefficients"] = self._fixed_coefficients(fitted)
+            result["fixed_effects"]["term_tests"] = self._term_tests(fitted)
+            result["random_effects"] = self._random_effect_summary(fitted)
+            result["diagnostics"] = self._diagnostics(fitted, alpha)
+            result["diagnostics_available"] = True
+            result["posthoc"]["overall_tukey_exploratory"] = (
+                self._tukey_exploratory(data, alpha)
+            )
+
+            if not result["converged"]:
+                result["warnings"].append(
+                    "The optimizer did not report convergence. Interpret estimates cautiously."
                 )
-                result_ri = model_ri.fit(method='lbfgs', maxiter=1000, disp=False)
-            
-                # Check for valid log-likelihood
-                is_valid_llf = np.isfinite(result_ri.llf)
-            
-                # Check for singular fit (near-zero random effect variance)
-                singular_fit = False
-                warning_msg = None
-            
-                if hasattr(result_ri, 'cov_re') and len(result_ri.cov_re) > 0:
-                    var_estimate = result_ri.cov_re.iloc[0, 0]
-                    if var_estimate < 1e-6:
-                        singular_fit = True
-                        warning_msg = f'Singular fit: random intercept variance near zero ({var_estimate:.2e})'
-                        print(f" WARNING: {warning_msg}")
-                        results['warnings'].append(warning_msg)
-                    elif var_estimate < 1e-4:
-                        warning_msg = f'Small random intercept variance: {var_estimate:.2e} (may indicate weak random effect)'
-                        print(f" NOTE: {warning_msg}")
-                        results['warnings'].append(warning_msg)
-                else:
-                    singular_fit = True
-                    warning_msg = 'Cannot compute random effect variance (model may be singular)'
-                    print(f" WARNING: {warning_msg}")
-                    results['warnings'].append(warning_msg)
-            
-                # Determine if model is valid for comparison
-                is_valid = is_valid_llf and not singular_fit
-            
-                results['models']['random_intercept'] = {
-                    'model': result_ri,
-                    'log_likelihood': result_ri.llf if is_valid_llf else np.nan,
-                    'aic': result_ri.aic if is_valid_llf else np.nan,
-                    'bic': result_ri.bic if is_valid_llf else np.nan,
-                    'n_params': len(result_ri.params),
-                    'random_effect_variance': var_estimate if hasattr(result_ri, 'cov_re') and len(result_ri.cov_re) > 0 else np.nan,
-                    'description': 'LMM with random intercept only (subject-specific baseline)',
-                    'valid': is_valid,
-                    'singular_fit': singular_fit,
-                    'warning': warning_msg,
-                    'is_valid_llf': is_valid_llf
+
+            random_variances = result["random_effects"].get("variances", {})
+            if random_variances and all(v < 1e-8 for v in random_variances.values()):
+                result["warnings"].append(
+                    "Estimated random-effect variance is near zero; inspect model specification."
+                )
+
+            result["recommendations"] = self._generate_recommendations(
+                result, alpha
+            )
+            self.lmm_results[metric] = result
+            self.analysis_results[metric] = result
+            return result
+
+        except Exception as exc:
+            result["error"] = f"Mixed model fitting failed: {exc}"
+            result["traceback"] = traceback.format_exc()
+            # Explicitly mark the model as unavailable. Plotting code can
+            # check these keys instead of assuming a fitted model exists.
+            result["model_for_diagnostics"] = None
+            result["model_full"] = None
+            result["models"] = {
+                "random_intercept": {
+                    "model": None, "valid": False, "error": result["error"]
                 }
-            
-                if is_valid:
-                    valid_models_for_comparison.append('random_intercept')
-                    print(f" Random intercept model fitted: LLF={result_ri.llf:.2f}, AIC={result_ri.aic:.2f}")
-                else:
-                    print(f" Random intercept model has issues: {warning_msg}")
-                
-            except Exception as e:
-                print(f" Random intercept model failed: {e}")
-                results['models']['random_intercept'] = {
-                    'error': str(e),
-                    'description': 'LMM with random intercept only',
-                    'valid': False,
-                    'singular_fit': True,
-                    'warning': f'Failed to fit: {str(e)}'
-                }
-                results['warnings'].append(f'Random intercept model failed: {str(e)}')
-        
-            # ============================================================
-            # MODEL 3: LMM with Random Intercept + Random Slope
-            # ============================================================
-            try:
-                # Check if we have enough data for random slope
-                n_subjects = lmm_df['PlantID'].nunique()
-                min_obs_per_subject = lmm_df.groupby('PlantID').size().min()
-            
-                if n_subjects >= 3 and min_obs_per_subject >= 3:
-                    model_rs = mixedlm(
-                        "Response ~ C(Line) * Time_centered",
-                        data=lmm_df,
-                        groups=lmm_df["PlantID"],
-                        re_formula="~Time_centered"
-                    )
-                    result_rs = model_rs.fit(method='lbfgs', maxiter=1000, disp=False)
-                
-                    # Check for valid log-likelihood
-                    is_valid_llf = np.isfinite(result_rs.llf)
-                
-                    # Extract random effect variances
-                    cov_re = result_rs.cov_re if hasattr(result_rs, 'cov_re') else None
-                    singular_fit = False
-                    warning_msg = None
-                
-                    if cov_re is not None and cov_re.shape[0] > 0:
-                        intercept_var = cov_re.iloc[0, 0]
-                        slope_var = cov_re.iloc[1, 1] if cov_re.shape[0] > 1 else np.nan
-                    
-                        # Check for singular fit
-                        if intercept_var < 1e-6 and slope_var < 1e-6:
-                            singular_fit = True
-                            warning_msg = f'Singular fit: both random effects near zero (int={intercept_var:.2e}, slope={slope_var:.2e})'
-                            print(f" WARNING: {warning_msg}")
-                            results['warnings'].append(warning_msg)
-                        elif intercept_var < 1e-6:
-                            singular_fit = True
-                            warning_msg = f'Singular fit: random intercept variance near zero ({intercept_var:.2e})'
-                            print(f" WARNING: {warning_msg}")
-                            results['warnings'].append(warning_msg)
-                        elif slope_var < 1e-6:
-                            singular_fit = True
-                            warning_msg = f'Singular fit: random slope variance near zero ({slope_var:.2e})'
-                            print(f" WARNING: {warning_msg}")
-                            results['warnings'].append(warning_msg)
-                        elif not np.isfinite(intercept_var) or not np.isfinite(slope_var):
-                            singular_fit = True
-                            warning_msg = 'Invalid random effect variances (NaN or Inf)'
-                            print(f" WARNING: {warning_msg}")
-                            results['warnings'].append(warning_msg)
-                    else:
-                        singular_fit = True
-                        warning_msg = 'Cannot compute random effect variances'
-                        print(f" WARNING: {warning_msg}")
-                        results['warnings'].append(warning_msg)
-                
-                    # Determine if model is valid for comparison
-                    is_valid = is_valid_llf and not singular_fit
-                
-                    results['models']['random_slope'] = {
-                        'model': result_rs,
-                        'log_likelihood': result_rs.llf if is_valid_llf else np.nan,
-                        'aic': result_rs.aic if is_valid_llf else np.nan,
-                        'bic': result_rs.bic if is_valid_llf else np.nan,
-                        'n_params': len(result_rs.params),
-                        'random_intercept_var': intercept_var if cov_re is not None and cov_re.shape[0] > 0 else np.nan,
-                        'random_slope_var': slope_var if cov_re is not None and cov_re.shape[0] > 1 else np.nan,
-                        'correlation': cov_re.iloc[0, 1] if cov_re is not None and cov_re.shape[0] > 1 else np.nan,
-                        'description': 'LMM with random intercept + random slope (subject-specific baseline and trajectory)',
-                        'valid': is_valid,
-                        'singular_fit': singular_fit,
-                        'warning': warning_msg,
-                        'is_valid_llf': is_valid_llf
-                    }
-                
-                    if is_valid:
-                        valid_models_for_comparison.append('random_slope')
-                        print(f" Random slope model fitted: LLF={result_rs.llf:.2f}, AIC={result_rs.aic:.2f}")
-                    else:
-                        print(f" Random slope model has issues: {warning_msg}")
-                else:
-                    print(f" Insufficient data for random slope: {n_subjects} subjects, min {min_obs_per_subject} obs/subject")
-                    results['models']['random_slope'] = {
-                        'error': f'Insufficient data: {n_subjects} subjects, min {min_obs_per_subject} obs/subject',
-                        'description': 'Random slope model not fitted (insufficient data)',
-                        'valid': False,
-                        'singular_fit': True,
-                        'warning': 'Insufficient data for random slope'
-                    }
-                    results['warnings'].append('Insufficient data for random slope model')
-            except Exception as e:
-                print(f" Random slope model failed: {e}")
-                results['models']['random_slope'] = {
-                    'error': str(e),
-                    'description': 'LMM with random intercept + slope',
-                    'valid': False,
-                    'singular_fit': True,
-                    'warning': f'Failed to fit: {str(e)}'
-                }
-                results['warnings'].append(f'Random slope model failed: {str(e)}')
-        
-            # ============================================================
-            # MODEL 4: Reduced Fixed Effects (if interaction is not significant)
-            # ============================================================
-            try:
-                # First check if interaction is significant in OLS
-                if 'ols' in results['models'] and results['models']['ols'].get('valid', False):
-                    ols_model = results['models']['ols']['model']
-                
-                    # Look for interaction term in OLS summary
-                    has_interaction = False
-                    for param in ols_model.params.index:
-                        if 'C(Line):Time_centered' in param:
-                            has_interaction = True
-                            break
-                
-                    if has_interaction:
-                        # Check if random intercept model is valid for reduced fixed effects
-                        if 'random_intercept' in results['models'] and results['models']['random_intercept'].get('valid', False):
-                            model_reduced = mixedlm(
-                                "Response ~ C(Line) + Time_centered",  # No interaction
-                                data=lmm_df,
-                                groups=lmm_df["PlantID"],
-                                re_formula="~1"
-                            )
-                            result_reduced = model_reduced.fit(method='lbfgs', maxiter=1000, disp=False)
-                        
-                            # Check if reduced model is valid
-                            is_valid_llf = np.isfinite(result_reduced.llf)
-                            singular_fit = False
-                            warning_msg = None
-                        
-                            if hasattr(result_reduced, 'cov_re') and len(result_reduced.cov_re) > 0:
-                                var_estimate = result_reduced.cov_re.iloc[0, 0]
-                                if var_estimate < 1e-6:
-                                    singular_fit = True
-                                    warning_msg = f'Singular fit: random intercept variance near zero ({var_estimate:.2e})'
-                                    results['warnings'].append(warning_msg)
-                        
-                            is_valid = is_valid_llf and not singular_fit
-                        
-                            results['models']['reduced_fixed'] = {
-                                'model': result_reduced,
-                                'log_likelihood': result_reduced.llf if is_valid_llf else np.nan,
-                                'aic': result_reduced.aic if is_valid_llf else np.nan,
-                                'bic': result_reduced.bic if is_valid_llf else np.nan,
-                                'n_params': len(result_reduced.params),
-                                'description': 'LMM with random intercept, reduced fixed effects (no interaction)',
-                                'valid': is_valid,
-                                'singular_fit': singular_fit,
-                                'warning': warning_msg,
-                                'is_valid_llf': is_valid_llf
-                            }
-                        
-                            if is_valid:
-                                valid_models_for_comparison.append('reduced_fixed')
-                                print(f" Reduced fixed effects model fitted: LLF={result_reduced.llf:.2f}")
-                else:
-                    print("Note: OLS model not available, skipping reduced fixed effects model")
-            except Exception as e:
-                print(f" Reduced fixed effects model failed: {e}")
-                # Non-critical, continue
-    
-        # ============================================================
-        # PERFORM MODEL COMPARISONS (ONLY ON VALID MODELS)
-        # ============================================================
-    
-        # Comparison 1: OLS vs Random Intercept (test if random effect is needed)
-        if 'ols' in results['models'] and 'random_intercept' in results['models']:
-            ols_valid = results['models']['ols'].get('valid', False)
-            ri_valid = results['models']['random_intercept'].get('valid', False)
-        
-            if ols_valid and ri_valid:
-                model_ols = results['models']['ols']['model']
-                model_ri = results['models']['random_intercept']['model']
-            
-                # Likelihood Ratio Test
-                lr_stat = 2 * (model_ri.llf - model_ols.llf)
-                df_diff = len(model_ri.params) - len(model_ols.params)
-            
-                if df_diff > 0 and lr_stat > 0:
-                    lr_p_value = 1 - stats.chi2.cdf(lr_stat, df_diff)
-                else:
-                    lr_p_value = 1.0  # Not significant if test is invalid
-            
-                # Check if LRT result is valid
-                is_valid_lrt = np.isfinite(lr_stat) and lr_stat > 0 and np.isfinite(lr_p_value)
-            
-                results['comparisons']['ols_vs_random_intercept'] = {
-                    'test': 'Likelihood Ratio Test',
-                    'lr_statistic': lr_stat if is_valid_lrt else np.nan,
-                    'df': df_diff,
-                    'p_value': lr_p_value if is_valid_lrt else np.nan,
-                    'significant': lr_p_value < alpha and is_valid_lrt if not np.isnan(lr_p_value) else False,
-                    'interpretation': 'Random intercept significantly improves fit' if (lr_p_value < alpha and is_valid_lrt and not np.isnan(lr_p_value)) else 'Random intercept does not significantly improve fit',
-                    'log_likelihood_ols': model_ols.llf,
-                    'log_likelihood_ri': model_ri.llf,
-                    'aic_ols': model_ols.aic,
-                    'aic_ri': model_ri.aic,
-                    'bic_ols': model_ols.bic,
-                    'bic_ri': model_ri.bic,
-                    'valid': is_valid_lrt,
-                    'warning': None if is_valid_lrt else 'LRT not valid (model convergence issues)'
-                }
-                print(f"\nComparison: OLS vs Random Intercept")
-                if is_valid_lrt:
-                    print(f"  LRT: χ²({df_diff}) = {lr_stat:.4f}, p = {lr_p_value:.6f}")
-                else:
-                    print(f"   LRT not valid (model convergence issues)")
-    
-        # Comparison 2: Random Intercept vs Random Slope (test if random slope is needed)
-        if 'random_intercept' in results['models'] and 'random_slope' in results['models']:
-            ri_valid = results['models']['random_intercept'].get('valid', False)
-            rs_valid = results['models']['random_slope'].get('valid', False)
-        
-            if ri_valid and rs_valid:
-                model_ri = results['models']['random_intercept']['model']
-                model_rs = results['models']['random_slope']['model']
-            
-                # Likelihood Ratio Test
-                lr_stat = 2 * (model_rs.llf - model_ri.llf)
-                # Adding random slope adds 2 parameters (slope variance + correlation)
-                # But could be 1 if correlation is fixed
-                df_diff = len(model_rs.params) - len(model_ri.params)
-            
-                if df_diff > 0 and lr_stat > 0:
-                    lr_p_value = 1 - stats.chi2.cdf(lr_stat, df_diff)
-                else:
-                    lr_p_value = 1.0
-            
-                is_valid_lrt = np.isfinite(lr_stat) and lr_stat > 0 and np.isfinite(lr_p_value)
-            
-                results['comparisons']['ri_vs_rs'] = {
-                    'test': 'Likelihood Ratio Test',
-                    'lr_statistic': lr_stat if is_valid_lrt else np.nan,
-                    'df': df_diff,
-                    'p_value': lr_p_value if is_valid_lrt else np.nan,
-                    'significant': lr_p_value < alpha and is_valid_lrt if not np.isnan(lr_p_value) else False,
-                    'interpretation': 'Random slope significantly improves fit' if (lr_p_value < alpha and is_valid_lrt and not np.isnan(lr_p_value)) else 'Random slope does not significantly improve fit',
-                    'log_likelihood_ri': model_ri.llf,
-                    'log_likelihood_rs': model_rs.llf,
-                    'aic_ri': model_ri.aic,
-                    'aic_rs': model_rs.aic,
-                    'bic_ri': model_ri.bic,
-                    'bic_rs': model_rs.bic,
-                    'random_slope_var': results['models']['random_slope'].get('random_slope_var', np.nan),
-                    'valid': is_valid_lrt,
-                    'warning': None if is_valid_lrt else 'LRT not valid (model convergence issues)'
-                }
-                print(f"\nComparison: Random Intercept vs Random Slope")
-                if is_valid_lrt:
-                    print(f"  LRT: χ²({df_diff}) = {lr_stat:.4f}, p = {lr_p_value:.6f}")
-                else:
-                    print(f"   LRT not valid (model convergence issues)")
-    
-        # Comparison 3: AIC/BIC for all valid models
-        aic_comparison = {}
-        bic_comparison = {}
-        model_descriptions = {}
-    
-        for model_name, model_data in results['models'].items():
-            if model_data.get('valid', False) and 'aic' in model_data:
-                aic_val = model_data['aic']
-                bic_val = model_data['bic']
-                if not np.isnan(aic_val) and not np.isnan(bic_val):
-                    aic_comparison[model_name] = aic_val
-                    bic_comparison[model_name] = bic_val
-                    model_descriptions[model_name] = model_data.get('description', model_name)
-    
-        if aic_comparison:
-            # Find best model by AIC and BIC
-            best_aic = min(aic_comparison, key=aic_comparison.get)
-            best_bic = min(bic_comparison, key=bic_comparison.get)
-        
-            # Determine if there's a clear winner
-            aic_diff = aic_comparison[best_bic] - aic_comparison[best_aic] if best_aic != best_bic else 0
-            bic_diff = bic_comparison[best_bic] - bic_comparison[best_aic] if best_aic != best_bic else 0
-        
-            results['comparisons']['aic_bic'] = {
-                'aic_values': aic_comparison,
-                'bic_values': bic_comparison,
-                'best_by_aic': best_aic,
-                'best_by_bic': best_bic,
-                'model_descriptions': model_descriptions,
-                'aic_difference': abs(aic_diff),
-                'bic_difference': abs(bic_diff),
-                'interpretation': f"Best model by AIC: {best_aic} ({model_descriptions.get(best_aic, best_aic)}), by BIC: {best_bic} ({model_descriptions.get(best_bic, best_bic)})"
             }
-        
-            # Determine best overall model
-            if best_aic == best_bic:
-                results['best_model'] = best_aic
-            else:
-                # BIC is more conservative, tends to select simpler models
-                # But if AIC and BIC disagree, use the simpler model
-                # Check which model is simpler (fewer parameters)
-                n_params_aic = results['models'][best_aic].get('n_params', 0)
-                n_params_bic = results['models'][best_bic].get('n_params', 0)
-            
-                if n_params_aic < n_params_bic:
-                    results['best_model'] = best_aic
-                elif n_params_bic < n_params_aic:
-                    results['best_model'] = best_bic
-                else:
-                    # If same complexity, use BIC's choice
-                    results['best_model'] = best_bic
-        
-            print(f"\nModel Selection:")
-            print(f"  AIC best: {best_aic} ({aic_comparison[best_aic]:.2f})")
-            print(f"  BIC best: {best_bic} ({bic_comparison[best_bic]:.2f})")
-            print(f"  Recommended: {results['best_model']}")
-        else:
-            # If no valid models for AIC/BIC, fallback to OLS if available
-            if 'ols' in results['models'] and results['models']['ols'].get('valid', False):
-                results['best_model'] = 'ols'
-                print(f"\nModel Selection: Only OLS model is valid, using it as best model")
-            else:
-                # If no models are valid, try to find the least problematic one
-                for model_name, model_data in results['models'].items():
-                    if 'error' not in model_data and not model_data.get('singular_fit', True):
-                        results['best_model'] = model_name
-                        print(f"\nModel Selection: Using {model_name} (least problematic)")
-                        break
-                else:
-                    results['best_model'] = 'ols'  # Default fallback
-    
-        # ============================================================
-        # GENERATE RECOMMENDATIONS
-        # ============================================================
-    
+            result["diagnostics_available"] = False
+            result["diagnostics"] = {
+                "available": False,
+                "reason": result["error"],
+            }
+            result["recommendations"] = [
+                "Do not interpret this analysis as a successful LMM.",
+                "Check subject identifiers, sample size, missingness, "
+                "predictor variation, and model convergence.",
+                "Do not automatically substitute ordinary OLS when "
+                "observations are repeated within subjects.",
+            ]
+            return result
+
+    # ------------------------------------------------------------------
+    # Standard and light/dark analyses
+    # ------------------------------------------------------------------
+
+    def run_linear_mixed_model(
+        self, df, metric="WUEi", alpha=0.05, subject_col=None
+    ):
+        data = self.prepare_balanced_lmm_data(
+            df, metric=metric, detect_darkness=False,
+            subject_col=subject_col,
+        )
+        formula = "Response ~ C(Line) * Time_centered"
+        return self._fit_analysis(data, metric, formula, alpha, "LMM")
+
+    def run_light_dark_lmm(
+        self, df, metric="WUEi", alpha=0.05, subject_col=None
+    ):
+        data = self.prepare_balanced_lmm_data(
+            df, metric=metric, detect_darkness=True,
+            subject_col=subject_col,
+        )
+        if data is None or data.empty:
+            return {"error": f"No valid data for {metric}."}
+
+        phases = sorted(data["Phase"].dropna().astype(str).unique().tolist())
+        if "dark" not in phases:
+            result = self._fit_analysis(
+                data, metric,
+                "Response ~ C(Line) * Time_centered",
+                alpha, "LMM (light only)",
+            )
+            result["note"] = "No qualifying dark phase was detected."
+            return result
+
+        # This model tests Line, Phase, Time, and their interactions,
+        # including whether line-specific time trajectories differ by phase.
+        formula = "Response ~ C(Line) * C(Phase) * Time_centered"
+        result = self._fit_analysis(
+            data, metric, formula, alpha, "Light-Dark LMM"
+        )
+        if "error" in result:
+            return result
+
+        result["phases"] = phases
+        result["has_light"] = "light" in phases
+        result["has_dark"] = "dark" in phases
+        comparisons = []
+        for line in sorted(data["Line"].unique()):
+            line_data = data[data["Line"] == line]
+            light = line_data.loc[
+                line_data["Phase"] == "light", "Response"
+            ]
+            dark = line_data.loc[
+                line_data["Phase"] == "dark", "Response"
+            ]
+            light_mean = float(light.mean()) if not light.empty else np.nan
+            dark_mean = float(dark.mean()) if not dark.empty else np.nan
+            difference = (
+                light_mean - dark_mean
+                if np.isfinite(light_mean) and np.isfinite(dark_mean)
+                else np.nan
+            )
+            relative = (
+                difference / dark_mean * 100
+                if np.isfinite(difference) and dark_mean != 0
+                else np.nan
+            )
+            comparisons.append({
+                "Line": line,
+                "Light_mean": light_mean,
+                "Dark_mean": dark_mean,
+                "Difference": difference,
+                "Relative_change_percent": relative,
+                "n_light": int(len(light)),
+                "n_dark": int(len(dark)),
+            })
+        result["phase_comparisons"] = comparisons
+        result["recommendations"] = self._generate_light_dark_recommendations(
+            result, alpha
+        )
+        return result
+
+    # ------------------------------------------------------------------
+    # Model comparison
+    # ------------------------------------------------------------------
+
+    def compare_lmm_models(
+        self, df, metric="WUEi", alpha=0.05, subject_col=None
+    ):
+        """
+        Compare ML-fitted candidate models using AIC/BIC and likelihoods.
+
+        Random-effect likelihood-ratio tests are boundary tests. Their
+        ordinary chi-square p-values are not generally exact; results are
+        labelled approximate and should not be treated as definitive.
+        """
+        data = self.prepare_balanced_lmm_data(
+            df, metric=metric, detect_darkness=False,
+            subject_col=subject_col,
+        )
+        if data is None or data.empty:
+            return {"error": f"No valid data for {metric}."}
+
+        formula_full = "Response ~ C(Line) * Time_centered"
+        formula_reduced = "Response ~ C(Line) + Time_centered"
+        models = {}
+        warnings_list = []
+
+        try:
+            ols_fit = ols(formula_full, data=data).fit()
+            models["ols"] = {
+                "model": ols_fit,
+                "log_likelihood": float(ols_fit.llf),
+                "aic": float(ols_fit.aic),
+                "bic": float(ols_fit.bic),
+                "n_params": int(len(ols_fit.params)),
+                "valid": True,
+                "description": "OLS (ignores within-subject correlation)",
+                "warning": "Not an appropriate inferential substitute for LMM with repeated observations.",
+            }
+        except Exception as exc:
+            models["ols"] = {"valid": False, "error": str(exc)}
+
+        fitted_objects = {}
+        candidates = [
+            ("random_intercept", formula_full, False),
+            ("random_slope", formula_full, True),
+            ("reduced_fixed", formula_reduced, False),
+        ]
+        for name, formula, random_slope in candidates:
+            try:
+                fit = self._fit_mixed(
+                    formula, data, random_slope=random_slope, reml=False
+                )
+                fitted_objects[name] = fit
+                cov = fit.cov_re
+                variances = (
+                    [float(cov.iloc[i, i]) for i in range(cov.shape[0])]
+                    if cov is not None else []
+                )
+                near_zero = any(
+                    (not np.isfinite(v)) or v < 1e-8 for v in variances
+                )
+                models[name] = {
+                    "model": fit,
+                    "log_likelihood": float(fit.llf),
+                    "aic": float(fit.aic),
+                    "bic": float(fit.bic),
+                    "n_params": int(len(fit.params)),
+                    "random_effect_variances": variances,
+                    "valid": bool(fit.converged and not near_zero),
+                    "converged": bool(fit.converged),
+                    "singular_fit": bool(near_zero),
+                    "description": {
+                        "random_intercept": "LMM: random intercept",
+                        "random_slope": "LMM: random intercept and time slope",
+                        "reduced_fixed": "LMM: additive Line + Time fixed effects",
+                    }[name],
+                    "warning": (
+                        "Non-convergence or near-zero random-effect variance."
+                        if not fit.converged or near_zero else None
+                    ),
+                }
+                if not fit.converged or near_zero:
+                    warnings_list.append(f"{name}: {models[name]['warning']}")
+            except Exception as exc:
+                models[name] = {
+                    "valid": False,
+                    "error": str(exc),
+                    "description": name,
+                }
+                warnings_list.append(f"{name} failed: {exc}")
+
+        # Compare ML-fitted nested fixed-effect models with the same
+        # random-effects structure (random intercept).
+        comparisons = {}
+        if "random_intercept" in fitted_objects and "reduced_fixed" in fitted_objects:
+            full = fitted_objects["random_intercept"]
+            reduced = fitted_objects["reduced_fixed"]
+            lr = max(0.0, 2.0 * (full.llf - reduced.llf))
+            df_diff = max(0, len(full.fe_params) - len(reduced.fe_params))
+            p = float(stats.chi2.sf(lr, df_diff)) if df_diff > 0 else np.nan
+            comparisons["full_vs_reduced_fixed"] = {
+                "test": "Likelihood-ratio test (ML)",
+                "lr_statistic": float(lr),
+                "df": int(df_diff),
+                "p_value": p,
+                "significant": bool(p < alpha) if np.isfinite(p) else False,
+                "note": "Nested fixed-effect comparison; both models use ML and the same random structure.",
+            }
+
+        # Random-effects tests are boundary problems; provide only an
+        # approximate reference p-value and state the limitation.
+        if "random_intercept" in fitted_objects:
+            ri = fitted_objects["random_intercept"]
+            try:
+                ols_ll = models["ols"]["log_likelihood"]
+                lr = max(0.0, 2.0 * (ri.llf - ols_ll))
+                p = float(0.5 * stats.chi2.sf(lr, 1))
+                comparisons["ols_vs_random_intercept"] = {
+                    "lr_statistic": float(lr),
+                    "p_value_approx": p,
+                    "significant_approx": bool(p < alpha),
+                    "note": (
+                        "Approximate 50:50 chi-square mixture for a variance "
+                        "component on the boundary. OLS/LMM likelihood comparison "
+                        "is provided as a diagnostic, not a definitive test."
+                    ),
+                }
+            except Exception:
+                pass
+
+        # Compare random-slope and random-intercept models. This is a
+        # boundary problem; report the ordinary chi-square reference only
+        # as an approximation, not as definitive evidence.
+        if "random_intercept" in fitted_objects and "random_slope" in fitted_objects:
+            ri = fitted_objects["random_intercept"]
+            rs = fitted_objects["random_slope"]
+            lr = max(0.0, 2.0 * (rs.llf - ri.llf))
+            df_diff = max(1, len(rs.params) - len(ri.params))
+            p_ordinary = float(stats.chi2.sf(lr, df_diff))
+            comparisons["random_intercept_vs_random_slope"] = {
+                "test": "Approximate likelihood-ratio test (ML; boundary caveat)",
+                "lr_statistic": float(lr),
+                "df_reference": int(df_diff),
+                "p_value_ordinary_chi_square": p_ordinary,
+                "note": (
+                    "The null places one or more variance components on the "
+                    "boundary. The ordinary chi-square p-value is approximate; "
+                    "prefer a parametric-bootstrap test for formal inference."
+                ),
+            }
+
+        aic_values = {
+            name: value["aic"] for name, value in models.items()
+            if value.get("valid") and np.isfinite(value.get("aic", np.nan))
+        }
+        bic_values = {
+            name: value["bic"] for name, value in models.items()
+            if value.get("valid") and np.isfinite(value.get("bic", np.nan))
+        }
+        best_aic = min(aic_values, key=aic_values.get) if aic_values else None
+        best_bic = min(bic_values, key=bic_values.get) if bic_values else None
+
+        # Prefer an LMM over OLS for repeated-measures inference.
+        eligible = {
+            k: v for k, v in aic_values.items() if k != "ols"
+        }
+        best_model = min(eligible, key=eligible.get) if eligible else None
+
+        result = {
+            "metric": metric,
+            "n_observations": int(len(data)),
+            "n_subjects": int(data["PlantID"].nunique()),
+            "models": models,
+            "comparisons": comparisons,
+            "aic_values": aic_values,
+            "bic_values": bic_values,
+            "best_by_aic": best_aic,
+            "best_by_bic": best_bic,
+            "best_model": best_model,
+            "warnings": warnings_list,
+            "recommendations": [
+                "Use ML-fitted AIC/BIC only to compare models fitted to the same observations and response.",
+                "Choose the random-effects structure using the experimental design, convergence, diagnostics, and information criteria together; do not select by AIC/BIC alone.",
+                "Random-effect likelihood-ratio tests require boundary-aware inference.",
+                "OLS ignores within-subject correlation and is shown only as a reference.",
+            ],
+            "_lmm_data": data,
+        }
+        self.lmm_results[f"{metric}_comparison"] = result
+        return result
+
+    # ------------------------------------------------------------------
+    # Recommendations and display formatting
+    # ------------------------------------------------------------------
+
+    def _generate_recommendations(self, results, alpha=0.05):
         recommendations = []
-        recommendations.append("LMM MODEL COMPARISON SUMMARY")
-        recommendations.append("=" * 50)
-        recommendations.append("")
-    
-        # Add warnings summary
-        if results['warnings']:
-            recommendations.append(" WARNINGS:")
-            for warn in results['warnings']:
-                recommendations.append(f"   {warn}")
-            recommendations.append("")
-            recommendations.append("   Interpretation may be affected by these warnings")
-            recommendations.append("   Check model validity before drawing conclusions")
-            recommendations.append("")
-    
-        # Random effect recommendations
-        if 'ols_vs_random_intercept' in results['comparisons']:
-            comp = results['comparisons']['ols_vs_random_intercept']
-            if comp.get('valid', False):
-                if comp.get('significant', False):
-                    recommendations.append(f" Random intercept is SIGNIFICANT (p={comp['p_value']:.4f})")
-                    recommendations.append("   Use LMM with random intercept to account for subject variability")
-                else:
-                    recommendations.append(f" Random intercept is NOT significant (p={comp['p_value']:.4f})")
-                    recommendations.append("   OLS may be sufficient for this data")
+        if "error" in results:
+            return [results["error"]]
+
+        tests = results.get("fixed_effects", {}).get("term_tests", {})
+        if tests:
+            recommendations.append("FIXED-EFFECT TESTS")
+            for term, test in tests.items():
+                if term.startswith("_"):
+                    continue
+                p = test.get("p_value", np.nan)
+                if np.isfinite(p):
+                    conclusion = "evidence of an effect" if p < alpha else "no clear evidence of an effect"
+                    recommendations.append(
+                        f"{term}: {conclusion} (Wald p={p:.4g})."
+                    )
+
+        if not results.get("converged", False):
+            recommendations.append(
+                "Model convergence was not confirmed. Review the model summary and diagnostics."
+            )
+
+        recommendations.extend([
+            "Interpret fixed effects in the context of the fitted interaction terms.",
+            "Use model-based contrasts for confirmatory pairwise comparisons.",
+            "Inspect residual-versus-fitted and Q-Q plots; normality tests alone are insufficient.",
+        ])
+        if results.get("warnings"):
+            recommendations.append("Warnings: " + " ".join(results["warnings"]))
+        return recommendations
+
+    def _generate_light_dark_recommendations(self, results, alpha=0.05):
+        recommendations = ["LIGHT-DARK REPEATED-MEASURES ANALYSIS"]
+        if "error" in results:
+            return [results["error"]]
+
+        tests = results.get("fixed_effects", {}).get("term_tests", {})
+        for term, test in tests.items():
+            if term.startswith("_"):
+                continue
+            p = test.get("p_value", np.nan)
+            if np.isfinite(p):
+                recommendations.append(
+                    f"{term}: {'significant' if p < alpha else 'not significant'} "
+                    f"(Wald p={p:.4g})."
+                )
+
+        recommendations.append(
+            "The Line × Phase × Time term tests whether time trajectories "
+            "differ jointly by line and phase."
+        )
+        recommendations.append(
+            "The phase means below are descriptive; they are not paired "
+            "or model-adjusted phase contrasts."
+        )
+        recommendations.append(
+            "For confirmatory light-versus-dark comparisons, calculate "
+            "contrasts from the fitted mixed model."
+        )
+        return recommendations
+
+    def format_results_for_display(self, results):
+        if not isinstance(results, dict):
+            return "Error: Results must be a dictionary."
+        if "error" in results:
+            return f"Error: {results['error']}"
+
+        lines = [
+            "=" * 70,
+            f"LINEAR MIXED MODEL ANALYSIS: {results.get('metric', 'Unknown')}",
+            "=" * 70,
+            "",
+            "DATA SUMMARY",
+            f"  Observations: {results.get('n_observations', 0)}",
+            f"  Lines: {results.get('n_lines', 0)}",
+            f"  Subjects: {results.get('n_plants', 0)}",
+            f"  Time points: {results.get('time_points', [])}",
+            f"  Formula: {results.get('formula', 'N/A')}",
+            f"  Converged: {results.get('converged', 'N/A')}",
+            "",
+            "FIXED EFFECTS (joint Wald tests)",
+        ]
+
+        term_tests = results.get("fixed_effects", {}).get("term_tests", {})
+        if not term_tests:
+            lines.append("  No fixed-effect term tests available.")
+        for term, test in term_tests.items():
+            if term.startswith("_"):
+                lines.append(f"  Warning: {test}")
+                continue
+            lines.append(
+                f"  {term}: statistic={test.get('statistic', np.nan):.4g}, "
+                f"df={test.get('df')}, p={test.get('p_value', np.nan):.5g}"
+            )
+
+        lines.extend(["", "FIXED-EFFECT COEFFICIENTS"])
+        coefficients = results.get("fixed_effects", {}).get("coefficients", {})
+        for name, value in coefficients.items():
+            lines.append(
+                f"  {name}: estimate={value['estimate']:.5g}, "
+                f"SE={value['std_error']:.5g}, p={value['p_value']:.5g}"
+            )
+
+        lines.extend(["", "RANDOM EFFECTS"])
+        random_effects = results.get("random_effects", {})
+        for name, value in random_effects.get("variances", {}).items():
+            lines.append(f"  {name} variance: {value:.6g}")
+        if "residual_variance" in random_effects:
+            lines.append(
+                f"  Residual variance: {random_effects['residual_variance']:.6g}"
+            )
+
+        lines.extend(["", "POST-HOC (EXPLORATORY)"])
+        posthoc = results.get("posthoc", {}).get("overall_tukey_exploratory", {})
+        pairs = posthoc.get("pairs", [])
+        lines.append(f"  Number of Tukey pairs: {len(pairs)}")
+        lines.append(
+            f"  Significant raw-observation pairs: "
+            f"{sum(pair.get('significant', False) for pair in pairs)}"
+        )
+        if posthoc.get("warning"):
+            lines.append(f"  Warning: {posthoc['warning']}")
+
+        lines.extend(["", "DIAGNOSTICS"])
+        diagnostics = results.get("diagnostics", {})
+        for key, value in diagnostics.items():
+            if isinstance(value, dict):
+                lines.append(f"  {key}: {value}")
             else:
-                warning_msg = comp.get('warning', 'LRT not valid')
-                recommendations.append(f" Random intercept comparison NOT VALID: {warning_msg}")
-                recommendations.append("   Check model warnings above")
-    
-        if 'ri_vs_rs' in results['comparisons']:
-            comp = results['comparisons']['ri_vs_rs']
-            if comp.get('valid', False):
-                if comp.get('significant', False):
-                    recommendations.append(f" Random slope is SIGNIFICANT (p={comp['p_value']:.4f})")
-                    recommendations.append(f"   Subjects have different trajectories over time")
-                    if 'random_slope_var' in comp and not np.isnan(comp['random_slope_var']):
-                        recommendations.append(f"   Random slope variance: {comp['random_slope_var']:.4f}")
-                else:
-                    recommendations.append(f" Random slope is NOT significant (p={comp['p_value']:.4f})")
-                    recommendations.append("   Random intercept model is sufficient")
-            else:
-                warning_msg = comp.get('warning', 'LRT not valid')
-                recommendations.append(f" Random slope comparison NOT VALID: {warning_msg}")
-                recommendations.append("   Check model warnings above")
-    
-        # Model selection recommendation
-        if results.get('best_model'):
-            best = results['best_model']
-            descriptions = {
-                'ols': 'OLS (no random effects)',
-                'random_intercept': 'LMM with random intercept',
-                'random_slope': 'LMM with random intercept + slope',
-                'reduced_fixed': 'LMM with reduced fixed effects'
-            }
-        
-            # Check if the best model has warnings
-            best_model_data = results['models'].get(best, {})
-            best_model_warning = best_model_data.get('warning', None)
-            best_model_valid = best_model_data.get('valid', True)
-        
-            recommendations.append("")
-            if best_model_valid and best_model_warning is None:
-                recommendations.append(f"RECOMMENDED MODEL: {descriptions.get(best, best)}")
-            else:
-                recommendations.append(f" RECOMMENDED MODEL: {descriptions.get(best, best)} (with warnings)")
-                if best_model_warning:
-                    recommendations.append(f"   {best_model_warning}")
-        
-            # Detailed recommendation based on best model
-            if best == 'random_slope':
-                recommendations.append("   Use LMM with both random intercept and slope for best fit")
-                recommendations.append("   This accounts for both baseline differences and varying trajectories")
-            elif best == 'random_intercept':
-                recommendations.append("   Use LMM with random intercept only")
-                recommendations.append("   Subjects differ in baseline but have similar trajectories")
-            elif best == 'ols':
-                recommendations.append("   OLS is sufficient (no significant random effects)")
-                recommendations.append("   Simpler model with adequate fit")
-            elif best == 'reduced_fixed':
-                recommendations.append("   Interaction term is not needed")
-                recommendations.append("   Use additive model (Line + Time) for fixed effects")
-        
-            # Add warning if best model has singular fit
-            if results['models'].get(best, {}).get('singular_fit', False):
-                recommendations.append("")
-                recommendations.append(" WARNING: Recommended model has singular fit")
-                recommendations.append("   Consider using the next best model or OLS")
-    
-        # Report model details
-        recommendations.append("")
-        recommendations.append("MODEL DETAILS:")
-        if 'aic_bic' in results['comparisons']:
-            comp = results['comparisons']['aic_bic']
-            recommendations.append(f"  AIC values: {comp['aic_values']}")
-            recommendations.append(f"  BIC values: {comp['bic_values']}")
-            recommendations.append(f"  {comp['interpretation']}")
-    
-        # Add final summary
-        recommendations.append("")
-        recommendations.append("=" * 50)
-        recommendations.append("INTERPRETATION GUIDANCE:")
-    
-        # Count valid models
-        valid_count = sum(1 for m in results['models'].values() if m.get('valid', False))
-        total_count = len(results['models'])
-    
-        if valid_count == 0:
-            recommendations.append("   No models converged properly. Consider:")
-            recommendations.append("     Checking data quality and outliers")
-            recommendations.append("     Using simpler models")
-            recommendations.append("     Increasing sample size")
-        elif valid_count < total_count:
-            recommendations.append(f"   Only {valid_count}/{total_count} models are valid")
-            recommendations.append("   Focus on the valid models for interpretation")
-            recommendations.append(f"   Recommended: {descriptions.get(results['best_model'], results['best_model'])}")
-        else:
-            recommendations.append(f"   All {valid_count} models converged properly")
-            recommendations.append(f"   Recommended: {descriptions.get(results['best_model'], results['best_model'])}")
-    
-        results['recommendations'] = recommendations
-    
-        return results
+                lines.append(f"  {key}: {value}")
+
+        lines.extend(["", "WARNINGS"])
+        lines.extend([f"  {warning}" for warning in results.get("warnings", [])] or ["  None"])
+
+        lines.extend(["", "RECOMMENDATIONS"])
+        lines.extend([f"  {item}" for item in results.get("recommendations", [])])
+
+        lines.extend(["", "=" * 70, "Analysis complete", "=" * 70])
+        return "\n".join(lines)
 
     def format_lmm_comparison_results(self, results):
-        """Format LMM comparison results for display with clear warnings"""
-        if 'error' in results:
+        if not isinstance(results, dict):
+            return "Error: Results must be a dictionary."
+        if "error" in results:
             return f"Error: {results['error']}"
-    
-        output = []
-        output.append("=" * 70)
-        output.append(f"LMM MODEL COMPARISON: {results.get('metric', 'Unknown')}")
-        output.append("=" * 70)
-        output.append("")
-        output.append(f"Observations: {results.get('n_observations', 0)}")
-        output.append(f"Subjects (replicates): {results.get('n_subjects', 0)}")
-        output.append("")
-    
-        # ============ DISPLAY WARNINGS FIRST (if any) ============
-        if results.get('warnings'):
-            output.append(" WARNINGS:")
-            output.append("-" * 50)
-            for warn in results['warnings']:
-                output.append(f"   {warn}")
-            output.append("")
-            output.append("   These warnings indicate model convergence issues")
-            output.append("   Results should be interpreted with caution")
-            output.append("   Consider using OLS model for reliable inference")
-            output.append("")
-    
-        # ============ MODEL SUMMARIES ============
-        output.append("1. MODEL SUMMARIES")
-        output.append("-" * 50)
-    
-        # Sort models: valid first, then by name
-        model_names = list(results['models'].keys())
-        model_names.sort(key=lambda x: (not results['models'][x].get('valid', False), x))
-    
-        for model_name in model_names:
-            model_data = results['models'][model_name]
-        
-            if 'error' in model_data:
-                output.append(f"\n  {model_name}: ❌ ERROR")
-                output.append(f"    {model_data['error']}")
-                continue
-        
-            output.append(f"\n  {model_data.get('description', model_name)}:")
-        
-            # Show validity status
-            if model_data.get('valid', False):
-                output.append(f"    Status:  Valid")
+
+        lines = [
+            "=" * 70,
+            f"LMM MODEL COMPARISON: {results.get('metric', 'Unknown')}",
+            "=" * 70,
+            f"Observations: {results.get('n_observations', 0)}",
+            f"Subjects: {results.get('n_subjects', 0)}",
+            "",
+            "CANDIDATE MODELS",
+        ]
+        for name, model in results.get("models", {}).items():
+            lines.append(f"  {name}: {model.get('description', name)}")
+            lines.append(f"    Valid: {model.get('valid', False)}")
+            if model.get("error"):
+                lines.append(f"    Error: {model['error']}")
+            for criterion in ("log_likelihood", "aic", "bic"):
+                value = model.get(criterion)
+                if value is not None and np.isfinite(value):
+                    lines.append(f"    {criterion.upper()}: {value:.4f}")
+            if model.get("warning"):
+                lines.append(f"    Warning: {model['warning']}")
+
+        lines.extend(["", "MODEL COMPARISONS"])
+        for name, comparison in results.get("comparisons", {}).items():
+            lines.append(f"  {name}: {comparison}")
+
+        lines.extend([
+            "",
+            f"Best by AIC: {results.get('best_by_aic')}",
+            f"Best by BIC: {results.get('best_by_bic')}",
+            f"Recommended eligible LMM by AIC: {results.get('best_model')}",
+            "",
+            "WARNINGS",
+        ])
+        lines.extend([f"  {w}" for w in results.get("warnings", [])] or ["  None"])
+        lines.extend(["", "RECOMMENDATIONS"])
+        lines.extend([f"  {r}" for r in results.get("recommendations", [])])
+        lines.extend(["", "=" * 70, "Analysis complete", "=" * 70])
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------------
+    # Backwards-compatible helper names
+    # ------------------------------------------------------------------
+
+    def _extract_tukey_pairs(self, tukey_result):
+        """Extract Tukey HSD pairs into a plain-Python list."""
+        try:
+            frame = tukey_result.summary_frame()
+            return [{
+                "group1": str(row["group1"]),
+                "group2": str(row["group2"]),
+                "meandiff": float(row["meandiff"]),
+                "p_value": float(row["p-adj"]),
+                "lower_ci": float(row["lower"]),
+                "upper_ci": float(row["upper"]),
+                "significant": bool(row["reject"]),
+            } for _, row in frame.iterrows()]
+        except Exception:
+            return []
+
+    def generate_compact_letters_for_llm(
+        self, groups, p_value_matrix, group_means=None, alpha=0.05
+    ):
+        """
+        Conservative compact-letter display.
+
+        Uses a greedy insert-and-share strategy. For publication-quality
+        displays, validate the result against the complete pairwise
+        significance matrix, especially with many groups.
+        """
+        groups = list(dict.fromkeys(groups))
+        if not groups:
+            return {}
+        if len(groups) == 1:
+            return {groups[0]: "a"}
+
+        ordered = sorted(
+            groups,
+            key=lambda g: group_means.get(g, 0) if group_means else 0,
+            reverse=True,
+        )
+        letter_sets = []
+        for group in ordered:
+            compatible = []
+            for idx, members in enumerate(letter_sets):
+                if all(
+                    not (
+                        p_value_matrix.get(tuple(sorted((str(group), str(other)))), 1.0)
+                        < alpha
+                    )
+                    for other in members
+                ):
+                    compatible.append(idx)
+
+            if compatible:
+                letter_sets[compatible[0]].append(group)
             else:
-                output.append(f"    Status:  Invalid/Convergence Issue")
-        
-            # Show log-likelihood (if valid)
-            llf = model_data.get('log_likelihood')
-            if llf is not None and not np.isnan(llf):
-                output.append(f"    Log-likelihood: {llf:.2f}")
-            else:
-                output.append(f"    Log-likelihood: N/A (model issue)")
-        
-            # Show AIC/BIC (if valid)
-            aic = model_data.get('aic')
-            bic = model_data.get('bic')
-            if aic is not None and not np.isnan(aic):
-                output.append(f"    AIC: {aic:.2f}")
-            else:
-                output.append(f"    AIC: N/A (model issue)")
-        
-            if bic is not None and not np.isnan(bic):
-                output.append(f"    BIC: {bic:.2f}")
-            else:
-                output.append(f"    BIC: N/A (model issue)")
-        
-            output.append(f"    Parameters: {model_data.get('n_params', 'N/A')}")
-        
-            # Show R² for OLS
-            if 'r_squared' in model_data:
-                output.append(f"    R²: {model_data['r_squared']:.4f}")
-                if 'adj_r_squared' in model_data:
-                    output.append(f"    Adj R²: {model_data['adj_r_squared']:.4f}")
-        
-            # Show random effect variances
-            if 'random_effect_variance' in model_data:
-                var_val = model_data['random_effect_variance']
-                if not np.isnan(var_val):
-                    output.append(f"    Random intercept variance: {var_val:.4f}")
-                else:
-                    output.append(f"    Random intercept variance: N/A")
-        
-            if 'random_slope_var' in model_data:
-                var_val = model_data['random_slope_var']
-                if not np.isnan(var_val):
-                    output.append(f"    Random slope variance: {var_val:.4f}")
-                else:
-                    output.append(f"    Random slope variance: N/A")
-        
-            if 'correlation' in model_data and not np.isnan(model_data['correlation']):
-                output.append(f"    Correlation: {model_data['correlation']:.4f}")
-        
-            # Show warning if present
-            if model_data.get('warning'):
-                output.append(f"     WARNING: {model_data['warning']}")
-            if model_data.get('singular_fit', False):
-                output.append(f"     Singular fit detected")
-    
-        output.append("")
-    
-        # ============ MODEL COMPARISONS ============
-        output.append("2. MODEL COMPARISONS")
-        output.append("-" * 50)
-    
-        # OLS vs Random Intercept
-        if 'ols_vs_random_intercept' in results.get('comparisons', {}):
-            comp = results['comparisons']['ols_vs_random_intercept']
-            output.append("\n  OLS vs Random Intercept LMM:")
-        
-            if comp.get('valid', False):
-                output.append(f"    Test: {comp.get('test', 'LRT')}")
-                output.append(f"    LR statistic: {comp.get('lr_statistic', 0):.4f}")
-                output.append(f"    df: {comp.get('df', 0)}")
-                output.append(f"    p-value: {comp.get('p_value', 1):.6f}")
-                if comp.get('significant', False):
-                    output.append("     Significant")
-                else:
-                    output.append("     Not significant")
-                output.append(f"    {comp.get('interpretation', '')}")
-                output.append(f"    Log-likelihood OLS: {comp.get('log_likelihood_ols', 'N/A'):.2f}")
-                output.append(f"    Log-likelihood RI: {comp.get('log_likelihood_ri', 'N/A'):.2f}")
-            else:
-                output.append(f"     NOT VALID: {comp.get('warning', 'LRT not valid')}")
-    
-        # Random Intercept vs Random Slope
-        if 'ri_vs_rs' in results.get('comparisons', {}):
-            comp = results['comparisons']['ri_vs_rs']
-            output.append("\n  Random Intercept vs Random Slope LMM:")
-        
-            if comp.get('valid', False):
-                output.append(f"    Test: {comp.get('test', 'LRT')}")
-                output.append(f"    LR statistic: {comp.get('lr_statistic', 0):.4f}")
-                output.append(f"    df: {comp.get('df', 0)}")
-                output.append(f"    p-value: {comp.get('p_value', 1):.6f}")
-                if comp.get('significant', False):
-                    output.append("     Significant")
-                else:
-                    output.append("     Not significant")
-                output.append(f"    {comp.get('interpretation', '')}")
-                output.append(f"    Log-likelihood RI: {comp.get('log_likelihood_ri', 'N/A'):.2f}")
-                output.append(f"    Log-likelihood RS: {comp.get('log_likelihood_rs', 'N/A'):.2f}")
-                if 'random_slope_var' in comp and not np.isnan(comp['random_slope_var']):
-                    output.append(f"    Random slope variance: {comp['random_slope_var']:.4f}")
-            else:
-                output.append(f"     NOT VALID: {comp.get('warning', 'LRT not valid')}")
-    
-        # AIC/BIC comparison
-        if 'aic_bic' in results.get('comparisons', {}):
-            comp = results['comparisons']['aic_bic']
-            output.append("\n  Information Criteria:")
-            output.append(f"    Best by AIC: {comp.get('best_by_aic', 'N/A')}")
-            output.append(f"    Best by BIC: {comp.get('best_by_bic', 'N/A')}")
-            output.append(f"    {comp.get('interpretation', '')}")
-            output.append("")
-            output.append("    AIC values:")
-            for model, aic in comp.get('aic_values', {}).items():
-                desc = comp.get('model_descriptions', {}).get(model, model)
-                output.append(f"      {desc}: {aic:.2f}")
-            output.append("    BIC values:")
-            for model, bic in comp.get('bic_values', {}).items():
-                desc = comp.get('model_descriptions', {}).get(model, model)
-                output.append(f"      {desc}: {bic:.2f}")
-    
-        output.append("")
-    
-        # ============ RECOMMENDATIONS ============
-        output.append("3. RECOMMENDATIONS")
-        output.append("-" * 50)
-        for rec in results.get('recommendations', []):
-            output.append(f"  {rec}")
-    
-        output.append("")
-        output.append("=" * 70)
-        output.append("Analysis complete")
-        output.append("=" * 70)
-    
-        return "\n".join(output)
-      
+                letter_sets.append([group])
+
+        # Ensure every non-significant pair shares at least one letter.
+        for i, first in enumerate(ordered):
+            for second in ordered[i + 1:]:
+                p = p_value_matrix.get(
+                    tuple(sorted((str(first), str(second)))), 1.0
+                )
+                if p >= alpha:
+                    containing = [
+                        idx for idx, members in enumerate(letter_sets)
+                        if first in members and second in members
+                    ]
+                    if not containing:
+                        letter_sets.append([first, second])
+
+        labels = "abcdefghijklmnopqrstuvwxyz"
+        output = {}
+        for idx, members in enumerate(letter_sets):
+            label = labels[idx] if idx < len(labels) else f"L{idx + 1}"
+            for group in members:
+                output[group] = output.get(group, "") + label
+        return output
+
 
 # ============================================
 # ANCOVA CLASS
