@@ -672,7 +672,7 @@ def get_coefficient_table_data():
 def get_color_table_data():
     """Get color table data"""
     color_data = pd.DataFrame({
-        'Light_Intensity': range(50, 1201, 25),
+        'PARi Light_Intensity': range(50, 1201, 25),
         'WHITE': [0.000197,0.000295,0.000394,0.000492,0.000591,0.000689,0.000788,0.000886,0.000985,
                   0.001083,0.001182,0.00128,0.001379,0.001477,0.001576,0.001674,0.001773,0.001871,
                   0.001970,0.002068,0.002167,0.002264,0.002364,0.002462,0.002561,0.002659,0.002758,
@@ -7935,10 +7935,10 @@ class ANCOVAAnalyzer:
         
         return "\n".join(output)
       
-# ============================================
-# MAIN APPLICATION CLASS
-# ============================================
-
+# Modified GEDA GasExchangeApp class. This file preserves the supplied class and
+# adds interactive PARi/light-source recomputation plus per-channel, per-PARi A/Ci fitting.
+# It is intended to replace the original GasExchangeApp class in the user's
+# existing module; retain that module's existing imports and metric functions.
 
 class GasExchangeApp:
     def __init__(self, root):
@@ -7968,6 +7968,8 @@ class GasExchangeApp:
         self.modified_calculated_data = None
         self.darkness_data = None
         self.radiation_data = None
+        self.pari_sources = None
+        self.pari_inputs = []
 
         # Parameter storage
         self.channel_names = {}
@@ -16373,113 +16375,448 @@ Commercial use inquiries should be directed to the email above.
         self.setup_plot_tab_structure(self.radiation_plots_notebook, 'radiation_fluxes', "Fluxes")
         
     def setup_radiation_tab(self):
-        """Redesign Radiation tab to match Darkness tab structure"""
+        """Build the Red+Blue Light workspace with settings separated from outputs.
+
+        Workflow: configure PARi and/or interval overrides in Settings, inspect the
+        recomputed values in the Data Table, then review radiation plots and A/Ci fits.
+        Explicit radiation intervals take precedence over PARi-derived absorbed light.
+        """
         tab = ttk.Frame(self.main_notebook)
         self.main_notebook.add(tab, text="Red+Blue Light")
-        
-        main_container = ttk.Frame(tab)
-        main_container.grid(row=0, column=0, sticky=(tk.N, tk.S, tk.E, tk.W), padx=10, pady=10)
-        
-        # Configure main container to expand
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(0, weight=1)
-        main_container.columnconfigure(0, weight=1)
-        main_container.rowconfigure(1, weight=1)  # Row 1 gets weight for notebook
-        
-        # Radiation controls
-        control_frame = ttk.LabelFrame(main_container, text="Radiation Interval Settings", padding="10")
-        control_frame.grid(row=0, column=0, sticky=(tk.W, tk.E), pady=(0, 10))
-        control_frame.columnconfigure(0, weight=1)
-        
-        ttk.Label(control_frame, text="Enter intervals (format: start-end:value; multiple separated by semicolon):").grid(
-            row=0, column=0, columnspan=2, sticky=tk.W, pady=(0, 10))
-        
-        # Create a frame for radiation inputs
-        radiation_inputs_container = ttk.Frame(control_frame)
-        radiation_inputs_container.grid(row=1, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(0, 10))
-        
-        # Create canvas and scrollbar for radiation inputs
+
+        self.radiation_notebook = ttk.Notebook(tab)
+        self.radiation_notebook.grid(
+            row=0, column=0, sticky=(tk.N, tk.S, tk.E, tk.W), padx=10, pady=10
+        )
+
+        # Put all input controls together, away from the read-only results table.
+        self.setup_radiation_settings_tab()
+        self.setup_radiation_plots_tab()
+        self.setup_radiation_data_table_tab()
+        self.setup_ac_curve_tab()
+
+    def setup_radiation_settings_tab(self):
+        """Collect interval overrides and PARi/light-source inputs in one place."""
+        tab = ttk.Frame(self.radiation_notebook)
+        self.radiation_notebook.add(tab, text="Radiation Settings")
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(0, weight=1)
+
+        outer = ttk.Frame(tab, padding=10)
+        outer.grid(row=0, column=0, sticky="nsew")
+        outer.columnconfigure(0, weight=1)
+
+        interval_frame = ttk.LabelFrame(
+            outer, text="Radiation Interval Settings", padding=10
+        )
+        interval_frame.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        interval_frame.columnconfigure(0, weight=1)
+        ttk.Label(
+            interval_frame,
+            text=("Enter intervals as start-end:value; separate multiple intervals "
+                  "with semicolons. Values override PARi-derived absorbed radiation "
+                  "for the specified channel and time range."),
+            wraplength=1050, justify="left"
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        radiation_inputs_container = ttk.Frame(interval_frame)
+        radiation_inputs_container.grid(
+            row=1, column=0, columnspan=2, sticky="ew", pady=(0, 8)
+        )
+        radiation_inputs_container.columnconfigure(0, weight=1)
         radiation_canvas = tk.Canvas(radiation_inputs_container, height=150)
-        radiation_scrollbar = ttk.Scrollbar(radiation_inputs_container, orient="vertical", command=radiation_canvas.yview)
+        radiation_scrollbar = ttk.Scrollbar(
+            radiation_inputs_container, orient="vertical", command=radiation_canvas.yview
+        )
         self.radiation_inputs_frame = ttk.Frame(radiation_canvas)
-        
         self.radiation_inputs_frame.bind(
             "<Configure>",
             lambda e: radiation_canvas.configure(scrollregion=radiation_canvas.bbox("all"))
         )
-        
         radiation_canvas.create_window((0, 0), window=self.radiation_inputs_frame, anchor="nw")
         radiation_canvas.configure(yscrollcommand=radiation_scrollbar.set)
-        
-        radiation_canvas.grid(row=0, column=0, sticky=(tk.W, tk.E))
-        radiation_scrollbar.grid(row=0, column=1, sticky=(tk.N, tk.S))
-        
-        # Configure columns
-        radiation_inputs_container.columnconfigure(0, weight=1)
-        self.radiation_inputs_frame.columnconfigure(0, weight=1)
-        self.radiation_inputs_frame.columnconfigure(1, weight=1)
-        self.radiation_inputs_frame.columnconfigure(2, weight=1)
-        self.radiation_inputs_frame.columnconfigure(3, weight=1)
-        
-        # Buttons
-        button_frame = ttk.Frame(control_frame)
-        button_frame.grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
-        
-        ttk.Button(button_frame, text="Apply Radiation Intervals", command=self.apply_radiation).grid(
-            row=0, column=0, sticky=tk.W, padx=(0, 10))
+        radiation_canvas.grid(row=0, column=0, sticky="ew")
+        radiation_scrollbar.grid(row=0, column=1, sticky="ns")
+        for col in range(4):
+            self.radiation_inputs_frame.columnconfigure(col, weight=1)
 
-        
-        # ADD DOWNLOAD BUTTON FOR RADIATION DATA
-        ttk.Button(button_frame, text="Download Radiation Data", command=self.download_radiation_data).grid(
-            row=0, column=2, sticky=tk.W, padx=(0, 10))
-        
-        # Radiation notebook - make it expand
-        self.radiation_notebook = ttk.Notebook(main_container)  # CHANGED NAME: radiation_notebook instead of radiation_plots_notebook
-        self.radiation_notebook.grid(row=1, column=0, sticky=(tk.N, tk.S, tk.E, tk.W))
-        
-        # Create only TWO tabs: one for all plots and one for data table (EXACTLY LIKE DARKNESS TAB)
-        self.setup_radiation_plots_tab()  # Single tab for ALL plots
-        self.setup_radiation_data_table_tab()  # Separate tab for data table
-         
+        interval_buttons = ttk.Frame(interval_frame)
+        interval_buttons.grid(row=2, column=0, columnspan=2, sticky="w")
+        ttk.Button(
+            interval_buttons, text="Apply Radiation Intervals", command=self.apply_radiation
+        ).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(
+            interval_buttons, text="Download Radiation Data", command=self.download_radiation_data
+        ).pack(side=tk.LEFT)
+
+        self.radiation_status_label = ttk.Label(
+            interval_frame,
+            text="Intervals are optional. If supplied, they override PARi-derived values in those ranges.",
+            foreground="gray", wraplength=1050, justify="left"
+        )
+        self.radiation_status_label.grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(8, 0)
+        )
+
+        self.setup_pari_settings_panel(outer)
+
+    def setup_pari_settings_panel(self, parent):
+        """Build PARi inputs in the settings page rather than above the data table."""
+        controls = ttk.LabelFrame(
+            parent, text="Incident Light Sources (PARi and colour)", padding=10
+        )
+        controls.grid(row=1, column=0, sticky="ew")
+        self.pari_inputs = []
+        defaults = [(150, "WHITE", 100), (0, "RED", 100)]
+        for i, (par_default, colour_default, area_default) in enumerate(defaults):
+            base_col = i * 6
+            ttk.Label(controls, text=f"Source {i + 1} PARi:").grid(
+                row=0, column=base_col, padx=4, pady=4, sticky="e"
+            )
+            par_var = tk.StringVar(value=str(par_default))
+            ttk.Entry(controls, textvariable=par_var, width=8).grid(
+                row=0, column=base_col + 1, padx=4, pady=4
+            )
+            ttk.Label(controls, text="Colour:").grid(
+                row=0, column=base_col + 2, padx=4, pady=4
+            )
+            colour_var = tk.StringVar(value=colour_default)
+            ttk.Combobox(
+                controls, textvariable=colour_var,
+                values=["WHITE", "RED", "BLUE"], width=8, state="readonly"
+            ).grid(row=0, column=base_col + 3, padx=4, pady=4)
+            ttk.Label(controls, text="Area %:").grid(
+                row=0, column=base_col + 4, padx=4, pady=4
+            )
+            area_var = tk.StringVar(value=str(area_default))
+            ttk.Entry(controls, textvariable=area_var, width=5).grid(
+                row=0, column=base_col + 5, padx=4, pady=4
+            )
+            self.pari_inputs.append((par_var, colour_var, area_var))
+
+        ttk.Button(
+            controls, text="Apply PARi & Recompute",
+            command=self.apply_pari_and_recompute
+        ).grid(row=1, column=0, columnspan=4, sticky="w", padx=4, pady=(8, 4))
+        self.absorbed_label = ttk.Label(
+            controls, text="PARi not applied", wraplength=1050, justify="left"
+        )
+        self.absorbed_label.grid(
+            row=2, column=0, columnspan=13, sticky="w", padx=6, pady=(2, 4)
+        )
+        ttk.Label(
+            controls,
+            text=("Recommended order: set PARi and apply it first; then enter any "
+                  "channel-specific interval overrides and apply those. Interval "
+                  "overrides have priority wherever their time ranges overlap."),
+            wraplength=1050, justify="left", foreground="gray"
+        ).grid(row=3, column=0, columnspan=13, sticky="w", padx=6, pady=(4, 0))
+
     def setup_radiation_data_table_tab(self):
-        """Setup a tab to display the radiation data table"""
-        tab = ttk.Frame(self.radiation_notebook)  # CHANGED: radiation_notebook
-        self.radiation_notebook.add(tab, text="Radiation Data Table")  # CHANGED: self.radiation_notebook
-        
-        main_container = ttk.Frame(tab)
-        main_container.grid(row=0, column=0, sticky=(tk.N, tk.S, tk.E, tk.W), padx=10, pady=10)
-        
-        # Configure main container to expand
+        """Read-only results table showing values after radiation settings are applied."""
+        tab = ttk.Frame(self.radiation_notebook)
+        self.radiation_notebook.add(tab, text="Radiation Data Table")
         tab.columnconfigure(0, weight=1)
-        tab.rowconfigure(0, weight=1)
+        tab.rowconfigure(1, weight=1)
+
+        info = ttk.Label(
+            tab,
+            text=("Calculated radiation data. To change PARi or interval overrides, "
+                  "use the Radiation Settings tab and apply the changes; this table "
+                  "then refreshes automatically."),
+            wraplength=1100, justify="left"
+        )
+        info.grid(row=0, column=0, sticky="w", padx=10, pady=10)
+
+        main_container = ttk.Frame(tab)
+        main_container.grid(row=1, column=0, sticky=(tk.N, tk.S, tk.E, tk.W), padx=10, pady=(0, 10))
         main_container.columnconfigure(0, weight=1)
         main_container.rowconfigure(0, weight=1)
-        
-        # Create treeview for radiation data
         frame = ttk.Frame(main_container)
         frame.grid(row=0, column=0, sticky=(tk.N, tk.S, tk.E, tk.W))
-        
         self.radiation_tree = ttk.Treeview(frame)
-        
-        # Configure tags for special rows
         self.radiation_tree.tag_configure('info', background='lightyellow')
-        
         vsb = ttk.Scrollbar(frame, orient="vertical", command=self.radiation_tree.yview)
         hsb = ttk.Scrollbar(frame, orient="horizontal", command=self.radiation_tree.xview)
         self.radiation_tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-        
         self.radiation_tree.grid(row=0, column=0, sticky=(tk.N, tk.S, tk.E, tk.W))
         vsb.grid(row=0, column=1, sticky=(tk.N, tk.S))
         hsb.grid(row=1, column=0, sticky=(tk.E, tk.W))
-        
-        main_container.columnconfigure(0, weight=1)
-        main_container.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(0, weight=1)
-        
-        # Store reference to the tab frame
         self.plot_tabs['radiation_data_table'] = tab
-    
+
+    # Coefficients transcribed from the supplied implementation PDF.
+    _PARI_LEVELS = list(range(50, 1201, 25))
+    _PARI_COEFFICIENTS = {
+        "WHITE": [0.000197,0.000295,0.000394,0.000492,0.000591,0.000689,0.000788,0.000886,0.000985,0.001083,0.001182,0.001280,0.001379,0.001477,0.001576,0.001674,0.001773,0.001871,0.001970,0.002068,0.002167,0.002264,0.002364,0.002462,0.002561,0.002659,0.002758,0.002856,0.002955,0.003053,0.003152,0.003250,0.003349,0.003447,0.003546,0.003644,0.003743,0.003841,0.003940,0.004038,0.004137,0.004235,0.004334,0.004432,0.004531,0.004629,0.004728],
+        "RED": [0.000186,0.000279,0.000372,0.000465,0.000558,0.000651,0.000744,0.000837,0.000930,0.001023,0.001116,0.001208,0.001301,0.001394,0.001487,0.001580,0.001673,0.001766,0.001859,0.001952,0.002045,0.002138,0.002231,0.002324,0.002417,0.002510,0.002603,0.002696,0.002789,0.002882,0.002975,0.003068,0.003161,0.003254,0.003347,0.003440,0.003533,0.003625,0.003718,0.003811,0.003904,0.003997,0.004090,0.004183,0.004276,0.004369,0.004462],
+        "BLUE": [0.000296,0.000444,0.000592,0.000740,0.000888,0.001036,0.001184,0.001332,0.001480,0.001628,0.001775,0.001923,0.002071,0.002219,0.002367,0.002515,0.002663,0.002811,0.002959,0.003107,0.003255,0.003403,0.003551,0.003699,0.003847,0.003995,0.004143,0.004291,0.004439,0.004587,0.004735,0.004883,0.005031,0.005179,0.005326,0.005474,0.005622,0.005770,0.005918,0.006066,0.006214,0.006362,0.006510,0.006658,0.006806,0.006954,0.007102],
+    }
+
+    def _read_sources_from_gui(self):
+        """Validate and return active (PARi, colour) light-source pairs."""
+        sources = []
+        for index, (par_var, colour_var, area_var) in enumerate(self.pari_inputs, start=1):
+            try:
+                par = float(par_var.get())
+            except (TypeError, ValueError):
+                raise ValueError(f"Source {index}: PARi must be a number.")
+            if not np.isfinite(par) or par < 0:
+                raise ValueError(f"Source {index}: PARi must be finite and >= 0.")
+            try:
+                area_percent = float(area_var.get())
+            except (TypeError, ValueError):
+                raise ValueError(f"Source {index}: area percentage must be a number.")
+            if not np.isfinite(area_percent) or not 0 <= area_percent <= 100:
+                raise ValueError(f"Source {index}: area percentage must be between 0 and 100.")
+            colour = colour_var.get().upper().strip()
+            if colour not in self._PARI_COEFFICIENTS:
+                raise ValueError(f"Source {index}: unsupported colour {colour!r}.")
+            if par > 0 and area_percent > 0:
+                sources.append((par, colour, area_percent / 100.0))
+        if not sources:
+            raise ValueError("Enter PARi > 0 for at least one light source.")
+        return sources
+
+    @classmethod
+    def _coefficient_for_par(cls, par, colour):
+        # np.interp clamps outside 50–1200; the GUI reports this to the user.
+        return float(np.interp(
+            par, np.asarray(cls._PARI_LEVELS, dtype=float),
+            np.asarray(cls._PARI_COEFFICIENTS[colour], dtype=float)
+        ))
+
+    def apply_pari_and_recompute(self):
+        """Apply combined light-source PARi to the original calculated data."""
+        try:
+            sources = self._read_sources_from_gui()
+            absorbed = sum(self._coefficient_for_par(par, colour) * fraction
+                           for par, colour, fraction in sources)
+        except ValueError as exc:
+            messagebox.showwarning("Invalid PARi input", str(exc))
+            return
+
+        self.pari_sources = sources
+        total_pari = sum(par * fraction for par, _, fraction in sources)
+        outside = any(par < 50 or par > 1200 for par, _, _ in sources)
+        note = " (coefficient clamped to 50–1200 range)" if outside else ""
+        self.absorbed_label.config(
+            text=(f"Total PARi = {total_pari:g} µmol m⁻² s⁻¹ | "
+                  f"absorbed_radiation = {absorbed:.6f} cal cm⁻² s⁻¹{note}")
+        )
+        if self.modified_calculated_data is None:
+            messagebox.showinfo(
+                "PARi configured", "PARi has been stored. Load/apply the data to recompute metrics."
+            )
+            return
+        self.update_radiation_data()
+
+    def setup_ac_curve_tab(self):
+        """Create the A/Ci tab; each channel gets its own plot."""
+        tab = ttk.Frame(self.radiation_notebook)
+        self.radiation_notebook.add(tab, text="A/Ci Curve")
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(0, weight=1)
+
+        # A scrollable plot area keeps the plots usable when many channels exist.
+        self.ac_plot_canvas = tk.Canvas(tab, highlightthickness=0)
+        self.ac_plot_scrollbar = ttk.Scrollbar(
+            tab, orient="vertical", command=self.ac_plot_canvas.yview
+        )
+        self.ac_plot_canvas.configure(yscrollcommand=self.ac_plot_scrollbar.set)
+        self.ac_plot_canvas.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
+        self.ac_plot_scrollbar.grid(row=0, column=1, sticky="ns", pady=6)
+
+        self.ac_plot_frame = ttk.Frame(self.ac_plot_canvas)
+        self.ac_plot_window = self.ac_plot_canvas.create_window(
+            (0, 0), window=self.ac_plot_frame, anchor="nw"
+        )
+        self.ac_plot_frame.bind(
+            "<Configure>",
+            lambda event: self.ac_plot_canvas.configure(
+                scrollregion=self.ac_plot_canvas.bbox("all")
+            )
+        )
+        self.ac_plot_canvas.bind(
+            "<Configure>",
+            lambda event: self.ac_plot_canvas.itemconfigure(
+                self.ac_plot_window, width=event.width
+            )
+        )
+
+        controls = ttk.Frame(tab)
+        controls.grid(row=1, column=0, columnspan=2, sticky="ew", padx=8, pady=5)
+        ttk.Button(controls, text="Fit & Plot A/Ci by Channel",
+                   command=self.plot_ac_curve).pack(side="left", padx=(0, 10))
+        self.ac_result_label = ttk.Label(
+            tab,
+            text=("Each channel is fitted separately. If several PARi values are present, "
+                  "each channel shows a separate fit for each PARi level."),
+            justify="left", anchor="w", wraplength=1100
+        )
+        self.ac_result_label.grid(row=2, column=0, columnspan=2,
+                                  sticky="ew", padx=10, pady=(2, 8))
+
+    @staticmethod
+    def _farquhar_rubisco(ci, vcmax, rd, gamma):
+        """Simplified Rubisco-limited Farquhar response used by this application."""
+        km = 270.0 * (1.0 + 210.0 / 165.0)
+        return vcmax * (ci - gamma) / (ci + km) - rd
+
+    def fit_ac_curve(self, frame, fix_rd=None):
+        """Fit one channel/PARi subset; return parameters and measured/fitted values."""
+        from scipy.optimize import curve_fit
+
+        required = ["CO2_exchange_rate", "intercell_CO2_conc_in_gas_phase", "CO2_comp_point"]
+        if not all(col in frame.columns for col in required):
+            return None
+        data = frame[required].replace([np.inf, -np.inf], np.nan).dropna()
+        data = data[data["intercell_CO2_conc_in_gas_phase"] > data["CO2_comp_point"] + 1]
+        if len(data) < 3:
+            return None
+
+        ci = data["intercell_CO2_conc_in_gas_phase"].to_numpy(dtype=float)
+        assimilation = data["CO2_exchange_rate"].to_numpy(dtype=float)
+        gamma = float(data["CO2_comp_point"].median())
+        try:
+            if fix_rd is None:
+                p0 = [max(float(np.nanmax(assimilation)) * 2, 1.0), 0.5]
+                params, _ = curve_fit(
+                    lambda x, v, r: self._farquhar_rubisco(x, v, r, gamma),
+                    ci, assimilation, p0=p0, bounds=([0, 0], [np.inf, np.inf]),
+                    maxfev=20000
+                )
+                vcmax, rd = map(float, params)
+            else:
+                rd = float(fix_rd)
+                params, _ = curve_fit(
+                    lambda x, v: self._farquhar_rubisco(x, v, rd, gamma),
+                    ci, assimilation,
+                    p0=[max(float(np.nanmax(assimilation)) * 2, 1.0)],
+                    bounds=([0], [np.inf]), maxfev=20000
+                )
+                vcmax = float(params[0])
+        except (RuntimeError, ValueError, FloatingPointError):
+            return None
+
+        fitted = self._farquhar_rubisco(ci, vcmax, rd, gamma)
+        ss_res = float(np.sum((assimilation - fitted) ** 2))
+        ss_tot = float(np.sum((assimilation - np.mean(assimilation)) ** 2))
+        r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+        return {
+            "Vcmax": vcmax, "Rd": rd, "gamma": gamma, "R2": r2,
+            "Ci": ci, "A_obs": assimilation, "A_fit": fitted,
+            "Ci_range": float(np.ptp(ci)), "n": len(data)
+        }
+
+    def plot_ac_curve(self):
+        """Fit and draw independent A/Ci plots for every channel and PARi level."""
+        if self.radiation_data is None or self.radiation_data.empty:
+            self.ac_result_label.config(text="No radiation data available.")
+            return
+
+        required = ["Channel", "CO2_exchange_rate",
+                    "intercell_CO2_conc_in_gas_phase", "CO2_comp_point"]
+        missing = [col for col in required if col not in self.radiation_data.columns]
+        if missing:
+            self.ac_result_label.config(
+                text="Cannot fit A/Ci: missing column(s): " + ", ".join(missing)
+            )
+            return
+
+        frame = self.radiation_data.copy()
+        has_pari = "PARi" in frame.columns
+        if not has_pari:
+            frame["PARi"] = np.nan
+
+        # Remove previous plot widgets/figure so rerunning does not stack canvases.
+        for child in self.ac_plot_frame.winfo_children():
+            child.destroy()
+        if hasattr(self, "fig_ac"):
+            plt.close(self.fig_ac)
+
+        channels = sorted(frame["Channel"].dropna().unique(), key=lambda value: str(value))
+        if not channels:
+            self.ac_result_label.config(text="No valid channel identifiers were found.")
+            return
+
+        # One vertically stacked plot per channel. PARi conditions are overlaid
+        # only within that channel, never pooled across different channels.
+        n_channels = len(channels)
+        self.fig_ac, axes = plt.subplots(
+            n_channels, 1, figsize=(9, max(4.0, 3.6 * n_channels)),
+            dpi=100, squeeze=False
+        )
+        self.axes_ac = [row[0] for row in axes]
+        self.canvas_ac = FigureCanvasTkAgg(self.fig_ac, master=self.ac_plot_frame)
+        self.canvas_ac.get_tk_widget().pack(fill="both", expand=True)
+
+        results_text = []
+        for ax, channel in zip(self.axes_ac, channels):
+            channel_frame = frame[frame["Channel"] == channel]
+            channel_label = str(channel)
+            ax.set_title(f"Channel {channel_label}", loc="left", fontsize=10, fontweight="bold")
+            ax.set_xlabel("Intercellular CO₂ concentration, Ci (µmol mol⁻¹)")
+            ax.set_ylabel("Net CO₂ assimilation, A (µmol m⁻² s⁻¹)")
+            ax.grid(True, alpha=0.25)
+
+            if has_pari and channel_frame["PARi"].notna().any():
+                groups = list(channel_frame.groupby("PARi", dropna=True, sort=True))
+            else:
+                groups = [(None, channel_frame)]
+
+            channel_has_fit = False
+            for pari, subset in groups:
+                result = self.fit_ac_curve(subset)
+                pari_label = "PARi not set" if pari is None else f"PARi {float(pari):g}"
+                if result is None:
+                    results_text.append(
+                        f"Channel {channel_label} | {pari_label}: insufficient valid points or fit failed."
+                    )
+                    continue
+
+                channel_has_fit = True
+                ci = result["Ci"]
+                ax.scatter(ci, result["A_obs"], s=23, alpha=0.8,
+                           label=f"{pari_label} observed (n={result['n']})")
+                ci_line = np.linspace(float(np.min(ci)), float(np.max(ci)), 200)
+                a_line = self._farquhar_rubisco(
+                    ci_line, result["Vcmax"], result["Rd"], result["gamma"]
+                )
+                ax.plot(ci_line, a_line, linewidth=2,
+                        label=f"{pari_label} fit")
+
+                status = "OK"
+                if result["Ci_range"] < 100 or not np.isfinite(result["R2"]) or result["R2"] < 0.7:
+                    status = "WEAK — not a reliable CO₂-response curve"
+                results_text.append(
+                    f"Channel {channel_label} | {pari_label}: "
+                    f"Vcmax={result['Vcmax']:.2f}, Rd={result['Rd']:.2f}, "
+                    f"R²={result['R2']:.3f}, Ci range={result['Ci_range']:.1f}, "
+                    f"n={result['n']} [{status}]"
+                )
+
+            if channel_has_fit:
+                ax.legend(fontsize=8, loc="best")
+            else:
+                ax.text(0.5, 0.5, "No valid A/Ci fit for this channel",
+                        transform=ax.transAxes, ha="center", va="center")
+
+        self.fig_ac.tight_layout(h_pad=2.0)
+        self.canvas_ac.draw()
+        self.ac_plot_canvas.configure(scrollregion=self.ac_plot_canvas.bbox("all"))
+
+        note = (
+            "Fits are independent for each Channel × PARi group. "
+            "A weak-fit flag is shown when Ci span <100 µmol mol⁻¹ or R² <0.7.\n\n"
+        )
+        self.ac_result_label.config(
+            text=note + ("\n".join(results_text) if results_text else "No fit possible.")
+        )
+
     def update_radiation_data_table(self):
         """Update the radiation data table display"""
         if self.radiation_data is None or self.radiation_tree is None:
@@ -16535,7 +16872,7 @@ Commercial use inquiries should be directed to the email above.
     
         for col in columns:
             # Get unit for this column
-            unit = UNITS_MAP.get(col, "")
+            unit = "µmol m⁻² s⁻¹" if col == "PARi" else UNITS_MAP.get(col, "")
         
             # Create single-line header with unit in parentheses
             if unit:
@@ -17543,7 +17880,150 @@ principles and standard gas exchange measurement protocols.
         )
         if filename:
             self.file_path_var.set(filename)
-            
+
+    def reset_single_file_state(self):
+        """Remove data-specific settings and results from the previously loaded file."""
+
+        # Clear previous datasets
+        self.raw_data = None
+        self.base_data = None
+        self.original_calculated_data = None
+        self.modified_calculated_data = None
+        self.darkness_data = None
+        self.radiation_data = None
+
+        # Reset channel-specific parameter adjustments
+        self.channel_names = {}
+        self.leaf_area_params = {}
+        self.air_flow_params = {}
+        self.radiation_params = {}
+        self.boundary_params = {}
+        self.cutic_params = {}
+
+        # Reset parameter-applied flags
+        self.parameters_applied = {
+            'channel_names': False,
+            'leaf_area': False,
+            'air_flow': False,
+            'radiation': False,
+            'boundary': False,
+            'cutic': False
+        }
+
+        # Reset darkness and radiation settings
+        self.darkness_settings = {}
+        self.radiation_settings = {}
+        self.darkness_applied = False
+        self.radiation_applied = False
+
+        # Reset PARi configuration
+        self.pari_sources = None
+
+        # Reset selected channels
+        self.selected_channels = []
+
+        # Reset channel-specific input widgets
+        for widgets in (self.darkness_widgets, self.radiation_widgets):
+            for widget in widgets.values():
+                try:
+                    widget.delete(0, tk.END)
+                except (tk.TclError, AttributeError):
+                    pass
+
+        # Reset PARi input fields to their default values
+        if hasattr(self, 'pari_inputs'):
+            defaults = [
+                ("150", "WHITE", "100"),
+                ("0", "RED", "100")
+            ]
+            for inputs, values in zip(self.pari_inputs, defaults):
+                for variable, value in zip(inputs, values):
+                    variable.set(value)
+
+        # Reset PARi information label
+        if hasattr(self, 'absorbed_label'):
+            self.absorbed_label.config(text="PARi not applied")
+
+        # Reset time adjustments
+        if hasattr(self, 'remove_start_var'):
+            self.remove_start_var.set("0")
+        if hasattr(self, 'remove_end_var'):
+            self.remove_end_var.set("0")
+        if hasattr(self, 'time0_shift_var'):
+            self.time0_shift_var.set("0") 
+
+        def reset_single_file_state(self):
+            """Remove data-specific settings and results from the previously loaded file."""
+
+            # Clear previous datasets
+            self.raw_data = None
+            self.base_data = None
+            self.original_calculated_data = None
+            self.modified_calculated_data = None
+            self.darkness_data = None
+            self.radiation_data = None
+
+            # Reset channel-specific parameter adjustments
+            self.channel_names = {}
+            self.leaf_area_params = {}
+            self.air_flow_params = {}
+            self.radiation_params = {}
+            self.boundary_params = {}
+            self.cutic_params = {}
+
+            # Reset parameter-applied flags
+            self.parameters_applied = {
+                'channel_names': False,
+                'leaf_area': False,
+                'air_flow': False,
+                'radiation': False,
+                'boundary': False,
+                'cutic': False
+            }
+
+            # Reset darkness and radiation settings
+            self.darkness_settings = {}
+            self.radiation_settings = {}
+            self.darkness_applied = False
+            self.radiation_applied = False
+
+            # Reset PARi configuration
+            self.pari_sources = None
+
+            # Reset selected channels
+            self.selected_channels = []
+
+            # Reset channel-specific input widgets
+            for widgets in (self.darkness_widgets, self.radiation_widgets):
+                for widget in widgets.values():
+                    try:
+                        widget.delete(0, tk.END)
+                    except (tk.TclError, AttributeError):
+                        pass
+
+            # Reset PARi input fields to their default values
+            if hasattr(self, 'pari_inputs'):
+                defaults = [
+                    ("150", "WHITE", "100"),
+                    ("0", "RED", "100")
+                ]
+                for inputs, values in zip(self.pari_inputs, defaults):
+                    for variable, value in zip(inputs, values):
+                        variable.set(value)
+
+            # Reset PARi information label
+            if hasattr(self, 'absorbed_label'):
+                self.absorbed_label.config(text="PARi not applied")
+
+            # Reset time adjustments
+            if hasattr(self, 'remove_start_var'):
+                self.remove_start_var.set("0")
+            if hasattr(self, 'remove_end_var'):
+                self.remove_end_var.set("0")
+            if hasattr(self, 'time0_shift_var'):
+                self.time0_shift_var.set("0")
+
+
     def process_file(self):
         filename = self.file_path_var.get()
         if not filename:
@@ -17566,8 +18046,9 @@ principles and standard gas exchange measurement protocols.
             self.root.update()  # Force UI update again
 
         try:
-            # Clear previous data
+            # Clear previous figures and all file-specific state
             self.clear_old_figures()
+            self.reset_single_file_state()
     
             # Load new data
             self.raw_data = pd.read_csv(filename, delimiter='\t', skiprows=2, 
@@ -18854,8 +19335,9 @@ principles and standard gas exchange measurement protocols.
             return
     
         # Show processing message
-        if self.slider_info_label is not None:
-            self.slider_info_label.config(
+        status_label = getattr(self, "radiation_status_label", self.slider_info_label)
+        if status_label is not None:
+            status_label.config(
                 text="PROCESSING RADIATION INTERVALS, PLEASE WAIT...", 
                 foreground="black",
                 background="pink",
@@ -18916,19 +19398,19 @@ principles and standard gas exchange measurement protocols.
         self.update_radiation_data()  
     
         # Clear processing message and show success
-        if self.slider_info_label is not None:
+        if status_label is not None:
             if has_entries:
                 total_intervals = sum(len(intervals) for intervals in self.radiation_settings.values())
-                self.slider_info_label.config(
+                status_label.config(
                     text=f" Radiation intervals applied to {len(self.radiation_settings)} channels ({total_intervals} intervals)", 
                     foreground="green",
                     background="",
                     font=("Arial", 8)
                 )
             else:
-                self.slider_info_label.config(
-                    text="Displaying original data without radiation intervals", 
-                    foreground="orange",
+                status_label.config(
+                    text="Displaying PARi-derived/original data without radiation interval overrides in \"Radiation Plots\" tab", 
+                    foreground="green",
                     background="",
                     font=("Arial", 8)
                 )
@@ -19179,80 +19661,61 @@ principles and standard gas exchange measurement protocols.
     
     
     def update_radiation_data(self):
-        # Start from CURRENT modified data
+        """Rebuild radiation results from the unmodified calculated data each time."""
         if self.modified_calculated_data is None:
             return
-        
         df = self.modified_calculated_data.copy()
-    
-        print(f"\nUpdate_radiation_data() starting")
-        print(f"Starting from modified data shape: {df.shape}")
-        print(f"Modified data channels: {df['Channel'].unique()}")
-    
-        # Apply radiation intervals if they exist
-        if self.radiation_settings:
-            print(f"Applying radiation settings: {self.radiation_settings}")
-            for channel, intervals in self.radiation_settings.items():
-                print(f"Processing channel {channel} with intervals: {intervals}")
-                for interval in intervals:
-                    # Use the exact interval values including the tiny epsilon for the endpoint
-                    mask = (df['Channel'].astype(str) == channel) & \
-                           (df['time_repeated'] >= interval['start']) & \
-                           (df['time_repeated'] <= interval['end'])  # This now includes the endpoint
-                
-                    if mask.any():
-                        # Get the actual time points being modified for verification
-                        modified_times = df.loc[mask, 'time_repeated'].tolist()
-                        old_values = df.loc[mask, 'absorbed_radiation'].tolist()
-                        df.loc[mask, 'absorbed_radiation'] = interval['value']
-                    
-                        print(f"Set absorbed_radiation to {interval['value']} for channel {channel}")
-                        print(f"  Time range: {interval['start']} to {interval['end']}")
-                        print(f"  Modified {len(modified_times)} points")
-                        print(f"  Time points modified: {modified_times[:5]}...")  # Show first 5
-                        print(f"  Old values were: {old_values[:3]}...")  # Show first 3 values
-                    else:
-                        print(f"No data found for channel {channel} in interval {interval['start']}-{interval['end']}")
-        
-            # Recalculate with radiation intervals applied
-            print(f"Recalculating metrics with radiation intervals")
-            df = calculate_common_metrics(df)
-            df = calculate_conductance_metrics(df)
-            df = calculate_stomatal_metrics(df)
-            df = calculate_ozone_metrics(df)
-            df = calculate_co2_metrics(df)
-            df = calculate_additional_metrics(df)
-        
-            # Apply time columns processing
-            try:
-                time0_shift = int(self.time0_shift_var.get())
-            except ValueError:
-                time0_shift = 0
-            
-            try:
-                remove_start = int(self.remove_start_var.get())
-            except ValueError:
-                remove_start = 0
-            
-            try:
-                remove_end = int(self.remove_end_var.get())
-            except ValueError:
-                remove_end = 0
-        
-            df = process_time_columns(df,
-                                      time0_shift,
-                                      remove_start,
-                                      remove_end)
-        else:
-            print(f"No radiation settings to apply")
-    
+
+        # Apply the interactive light-source settings first.
+        if self.pari_sources:
+            total_pari = sum(par * fraction for par, _, fraction in self.pari_sources)
+            total_absorbed = sum(
+                self._coefficient_for_par(par, colour) * fraction
+                for par, colour, fraction in self.pari_sources
+            )
+            df["PARi"] = total_pari
+            df["absorbed_radiation"] = total_absorbed
+
+        # Radiation time intervals intentionally take precedence over the PARi-derived
+        # value for the rows/channels where the user explicitly specified an interval.
+        for channel, intervals in (self.radiation_settings or {}).items():
+            for interval in intervals:
+                mask = (
+                    (df["Channel"].astype(str) == str(channel))
+                    & (df["time_repeated"] >= interval["start"])
+                    & (df["time_repeated"] <= interval["end"])
+                )
+                if mask.any():
+                    df.loc[mask, "absorbed_radiation"] = interval["value"]
+
+        # Recalculate all dependent metrics after absorbed_radiation is final.
+        df = calculate_common_metrics(df)
+        df = calculate_conductance_metrics(df)
+        df = calculate_stomatal_metrics(df)
+        df = calculate_ozone_metrics(df)
+        df = calculate_co2_metrics(df)
+        df = calculate_additional_metrics(df)
+
+        try:
+            time0_shift = int(self.time0_shift_var.get())
+        except (ValueError, AttributeError):
+            time0_shift = 0
+        try:
+            remove_start = int(self.remove_start_var.get())
+        except (ValueError, AttributeError):
+            remove_start = 0
+        try:
+            remove_end = int(self.remove_end_var.get())
+        except (ValueError, AttributeError):
+            remove_end = 0
+        df = process_time_columns(df, time0_shift, remove_start, remove_end)
+
         self.radiation_data = df
-        print(f"Radiation data shape: {self.radiation_data.shape}")
-        print(f"Radiation data channels: {self.radiation_data['Channel'].unique()}")
-    
         self.update_radiation_plots()
         self.update_radiation_data_table()
-    
+        if hasattr(self, "canvas_ac"):
+            self.plot_ac_curve() if "PARi" in df.columns else None
+
     def update_raw_data_display(self):
         if self.base_data is None:
             return
@@ -20279,73 +20742,73 @@ principles and standard gas exchange measurement protocols.
         # Define ALL radiation plots configuration - SAME 23 VARIABLES AS DARKNESS TAB
         radiation_plots = [
             # 1. Absorbed radiation
-            ("absorbed_radiation", "Absorbed Radiation (R B light)", "Radiation"),
+            ("absorbed_radiation", "Absorbed Radiation (radiation updated)", "Radiation"),
         
             # 2. CO₂ exchange rate
-            ("CO2_exchange_rate", "CO₂ Exchange Rate - (R B light)", "CO₂ Exchange Rate"),
+            ("CO2_exchange_rate", "CO₂ Exchange Rate - (radiation updated)", "CO₂ Exchange Rate"),
         
             # 3. Transpiration H₂O evolution rate
-            ("Transpiration_H2O_evol_rate", "Transpiration H₂O Evolution Rate - (R B light)", "Transpiration Rate"),
+            ("Transpiration_H2O_evol_rate", "Transpiration H₂O Evolution Rate - (radiation updated)", "Transpiration Rate"),
         
             # 4. Leaf temperature
-            ("leaf_temp_c", "Leaf Temperature - (R B light)", "Leaf Temperature"),
+            ("leaf_temp_c", "Leaf Temperature - (radiation updated)", "Leaf Temperature"),
         
             # 5. VPD (Vapor Pressure Deficit)
-            ("VPD", "Vapor Pressure Deficit (VPD) - (R B light)", "VPD"),
+            ("VPD", "Vapor Pressure Deficit (VPD) - (radiation updated)", "VPD"),
         
             # 6. Stomatal conductance (corrected)
-            ("Stomatal_conductance_corrected", "Stomatal Conductance (Corrected) - (R B light)", "Conductance"),
+            ("Stomatal_conductance_corrected", "Stomatal Conductance (Corrected) - (radiation updated)", "Conductance"),
         
             # 7. Overall conductance
-            ("overall_conductance", "7. Overall Conductance - (R B light)", "Conductance"),
+            ("overall_conductance", "7. Overall Conductance - (radiation updated)", "Conductance"),
         
             # 8. Boundary layer conductance
-            ("b_layer_conductance", "Boundary Layer Conductance - (R B light)", "Conductance"),
+            ("b_layer_conductance", "Boundary Layer Conductance - (radiation updated)", "Conductance"),
         
             # 9. Corrected leaf conductance
-            ("corr_leaf_conductance", "Corrected Leaf Conductance - (R B light)", "Conductance"),
+            ("corr_leaf_conductance", "Corrected Leaf Conductance - (radiation updated)", "Conductance"),
         
             # 10. Corrected stomatal conductance
-            ("corr_stomatal_conductance", "Corrected Stomatal Conductance - (R B light)", "Conductance"),
+            ("corr_stomatal_conductance", "Corrected Stomatal Conductance - (radiation updated)", "Conductance"),
         
             # 11. Stomatal resistance to CO₂
-            ("stom_resist_to_CO2", "Stomatal Resistance to CO₂ - (R B light)", "Resistance"),
+            ("stom_resist_to_CO2", "Stomatal Resistance to CO₂ - (radiation updated)", "Resistance"),
         
             # 12. Boundary layer resistance to CO₂
-            ("b_layer_resist_to_CO2", "Boundary Layer Resistance to CO₂ - (R B light)", "Resistance"),
+            ("b_layer_resist_to_CO2", "Boundary Layer Resistance to CO₂ - (radiation updated)", "Resistance"),
         
             # 13. Vapor pressure around leaves
-            ("vapor_pressure_around_leaves", "Vapor Pressure Around Leaves - (R B light)", "Vapor Pressure"),
+            ("vapor_pressure_around_leaves", "Vapor Pressure Around Leaves - (radiation updated)", "Vapor Pressure"),
         
             # 14. Saturation vapor pressure inside leaves
-            ("saturation_vapor_pressure_inside_leaves", "Saturation Vapor Pressure Inside Leaves - (R B light)", "Vapor Pressure"),
+            ("saturation_vapor_pressure_inside_leaves", "Saturation Vapor Pressure Inside Leaves - (radiation updated)", "Vapor Pressure"),
         
             # 15. Normalised corrected stomatal conductance
-            ("normalised_corr_stomatal_conductance", "Normalised Corrected Stomatal Conductance - (R B light)", "Normalised Conductance"),
+            ("normalised_corr_stomatal_conductance", "Normalised Corrected Stomatal Conductance - (radiation updated)", "Normalised Conductance"),
         
             # 16. Intercellular CO₂ concentration
-            ("intercell_CO2_conc_in_gas_phase", "Intercellular CO₂ Concentration - (R B light)", "CO₂ Concentration"),
+            ("intercell_CO2_conc_in_gas_phase", "Intercellular CO₂ Concentration - (radiation updated)", "CO₂ Concentration"),
         
             # 17. Mesophyll conductance
-            ("mesophyll_conductance_for_CO2", "Mesophyll Conductance for CO₂ - (R B light)", "Conductance"),
+            ("mesophyll_conductance_for_CO2", "Mesophyll Conductance for CO₂ - (radiation updated)", "Conductance"),
         
             # 18. Corrected CO₂ gradient
-            ("corr_ted_CO2_grad", "Corrected CO₂ Gradient - (R B light)", "CO₂ Gradient"),
+            ("corr_ted_CO2_grad", "Corrected CO₂ Gradient - (radiation updated)", "CO₂ Gradient"),
         
             # 19. Corrected conductance for O₃
-            ("corr_conductance_for_O3_c", "Corrected Conductance for O₃ - (R B light)", "Conductance"),
+            ("corr_conductance_for_O3_c", "Corrected Conductance for O₃ - (radiation updated)", "Conductance"),
         
             # 20. Corrected stomatal O₃ uptake rate
-            ("corr_stomatal_O3_uptake_rate", "Corrected Stomatal O₃ Uptake Rate - (R B light)", "O₃ Uptake Rate"),
+            ("corr_stomatal_O3_uptake_rate", "Corrected Stomatal O₃ Uptake Rate - (radiation updated)", "O₃ Uptake Rate"),
         
             # 21. Corrected cumulative O₃ dose
-            ("corr_cumul_O3_dose", "Corrected Cumulative O₃ Dose - (R B light)", "O₃ Dose"),
+            ("corr_cumul_O3_dose", "Corrected Cumulative O₃ Dose - (radiation updated)", "O₃ Dose"),
         
             # 22. Corrected stomatal change rate
-            ("corr_stomatal_change_rate", "Corrected Stomatal Change Rate - (R B light)", "Change Rate"),
+            ("corr_stomatal_change_rate", "Corrected Stomatal Change Rate - (radiation updated)", "Change Rate"),
         
             # 23. Relative stomatal conductance change rate
-            ("relat_stom_cond_change_rate", "Relative Stomatal Conductance Change Rate - (R B light)", "Change Rate")
+            ("relat_stom_cond_change_rate", "Relative Stomatal Conductance Change Rate - (radiation updated)", "Change Rate")
         ]
     
         # Filter out plots that don't exist in the data
@@ -20901,6 +21364,8 @@ principles and standard gas exchange measurement protocols.
         # Force garbage collection to free memory
         gc.collect()
 
+
+        
 # ============================================
 # MAIN ENTRY POINT
 # ============================================
