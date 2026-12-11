@@ -364,6 +364,8 @@ To redefine absorbed radiation for specific time intervals:
 - Values overwrite original `absorbed_radiation` for the specified time range
 - All dependent metrics are recalculated
 
+If you are performing A/Ci Curve fitting, you can indicate Incident Light Sources (PARi and colour), WHITE, or RED + BLUE in PARi and % of Area and recompute the values. Individual plots will be generated and evaluated Vcmax, Rd, R², Ci range n and reliability for CO₂ response curve for each channel.
+
 ### Radiation Data Table
 
 - View modified data in the **Radiation Data Table** tab
