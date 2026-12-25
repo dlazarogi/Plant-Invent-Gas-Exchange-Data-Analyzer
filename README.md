@@ -230,6 +230,8 @@ Follow the physiological dependency order in **Interactive Plots** tab:
    - Water-use efficiency
    - Compare intrinsic, instantaneous, gross and V_cmax-based WUE
 
+10 **A/Ci curves**. Based on the Farquhar–von Caemmerer–Berry (FvCB) 
+
 > ⚠️ Do not interpret downstream variables (e.g., mesophyll conductance or V_cmax approximation) before validating upstream conditions (CO₂ exchange, leaf temperature, humidity and conductances).
 
 ### Plot Features
