@@ -364,7 +364,9 @@ To redefine absorbed radiation for specific time intervals:
 - Values overwrite original `absorbed_radiation` for the specified time range
 - All dependent metrics are recalculated
 
-If you are performing A/Ci Curve fitting, you can indicate Incident Light Sources (PARi and colour), WHITE, or RED + BLUE in PARi and % of Area and recompute the values. Individual plots will be generated and evaluated Vcmax, Rd, R², Ci range n and reliability for CO₂ response curve for each channel.
+If you are performing A/Ci Curve fitting, you can perform directly the importation of the calculated data in the Radiation settings tab -> Apply radiation intervals, or indicate Incident Light Sources (PARi and colour), WHITE, or RED + BLUE in PARi and % of Area and recompute the values. Graphs and calculated data can be downloaded. Individual plots will be generated and evaluated Vcmax, Rd, R², Ci range n and reliability for CO₂ response curve for each channel. 
+
+In batch process for A/Ci Curve fitting, it is assumed the individual files have been properly prepared before importing for batch analysis.
 
 ### Radiation Data Table
 
@@ -884,4 +886,40 @@ You need a Commercial License if you want to:
 - **Can I share the software with colleagues?** Yes, under the Research License for non-commercial collaboration.
 - **Can I modify the code?** Yes under both licenses, but modifications must remain under the same license for Research users.
 
+
+### Hardware and software used
+  os: Linux 6.8.0-155-generic,
+  
+  architecture: x86_64,
+  
+  python version: 3.12.2,
+  
+  cpu physical cores: 8,
+  
+  cpu logical cores: 16,
+  
+  ram total gb: 31.11,
+  
+  packages:
+  
+    scipy: 1.15.3,
+    
+    statsmodels: 0.14.2,
+    
+    matplotlib: 3.9.2,
+    
+    pillow: 12.1.1,
+    
+    openpyxl: 3.1.5,
+    
+    pandas: 2.2.2
+  
+  gpus:
+  
+      name: NVIDIA GeForce RTX 3060 Laptop GPU,
+      
+      driver: 570.211.01,
+      
+      memory mb: 6144.0
+      
 *Gas Exchange Data Processing App – User Workflow Documentation*
