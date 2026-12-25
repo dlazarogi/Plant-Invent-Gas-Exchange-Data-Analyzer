@@ -11926,16 +11926,614 @@ class GasExchangeApp:
 
         # Show initial placeholder message
         self.show_wuei_dist_placeholder_message()
-    
-        # ============ TAB 4: ANOVA + Tukey Analysis (NEW - before LLM) ============
+
+        # ============ TAB 4: Batch A/Ci Analysis ============
+        self.setup_batch_ac_curve_tab()
+
+        # ============ TAB 5: ANOVA + Tukey Analysis ============
         self.setup_anova_analysis_tab()
-    
-        # ============ TAB 5: LLM Analysis ============
-        self.setup_llm_analysis_tab()
         
         # ============ TAB 6 ANCOVA analysis ============
         self.setup_ancova_analysis_tab()
 
+    # ============================================================
+    # BATCH A/Ci ANALYSIS
+    # ============================================================
+
+    def setup_batch_ac_curve_tab(self):
+        """
+        Create the Batch A/Ci analysis tab.
+
+        Each source file and channel is fitted independently.
+        """
+
+        tab = ttk.Frame(self.batch_results_notebook)
+
+        self.batch_results_notebook.add(
+            tab,
+            text="A/Ci Analysis"
+        )
+
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(0, weight=1)
+
+        # --------------------------------------------------------
+        # Scrollable plot area
+        # --------------------------------------------------------
+
+        self.batch_ac_canvas = tk.Canvas(
+            tab,
+            highlightthickness=0
+        )
+
+        self.batch_ac_scrollbar = ttk.Scrollbar(
+            tab,
+            orient="vertical",
+            command=self.batch_ac_canvas.yview
+        )
+
+        self.batch_ac_canvas.configure(
+            yscrollcommand=self.batch_ac_scrollbar.set
+        )
+
+        self.batch_ac_canvas.grid(
+            row=0,
+            column=0,
+            sticky="nsew",
+            padx=6,
+            pady=6
+        )
+
+        self.batch_ac_scrollbar.grid(
+            row=0,
+            column=1,
+            sticky="ns",
+            pady=6
+        )
+
+        self.batch_ac_plot_frame = ttk.Frame(
+            self.batch_ac_canvas
+        )
+
+        self.batch_ac_plot_window = (
+            self.batch_ac_canvas.create_window(
+                (0, 0),
+                window=self.batch_ac_plot_frame,
+                anchor="nw"
+            )
+        )
+
+        self.batch_ac_plot_frame.bind(
+            "<Configure>",
+            lambda event: self.batch_ac_canvas.configure(
+                scrollregion=self.batch_ac_canvas.bbox("all")
+            )
+        )
+
+        self.batch_ac_canvas.bind(
+            "<Configure>",
+            lambda event: self.batch_ac_canvas.itemconfigure(
+                self.batch_ac_plot_window,
+                width=event.width
+            )
+        )
+
+        # --------------------------------------------------------
+        # Control buttons
+        # --------------------------------------------------------
+
+        controls = ttk.Frame(tab)
+
+        controls.grid(
+            row=1,
+            column=0,
+            columnspan=2,
+            sticky="ew",
+            padx=8,
+            pady=5
+        )
+
+        ttk.Button(
+            controls,
+            text="Fit & Plot Batch A/Ci",
+            command=self.plot_batch_ac_curves
+        ).pack(
+            side="left",
+            padx=(0, 10)
+        )
+
+        ttk.Button(
+            controls,
+            text="Download Batch A/Ci Plots",
+            command=self.download_batch_ac_plots
+        ).pack(
+            side="left",
+            padx=(0, 10)
+        )
+
+        ttk.Button(
+            controls,
+            text="Download Batch A/Ci Results",
+            command=self.download_batch_ac_results
+        ).pack(
+            side="left",
+            padx=(0, 10)
+        )
+
+        # --------------------------------------------------------
+        # Results information
+        # --------------------------------------------------------
+
+        self.batch_ac_result_label = ttk.Label(
+            tab,
+            text=(
+                "Run batch processing first, then click "
+                "'Fit & Plot Batch A/Ci'.\n\n"
+                "Each source file and channel will be fitted "
+                "independently."
+            ),
+            justify="left",
+            anchor="w",
+            wraplength=1100
+        )
+
+        self.batch_ac_result_label.grid(
+            row=2,
+            column=0,
+            columnspan=2,
+            sticky="ew",
+            padx=10,
+            pady=(2, 8)
+        )
+
+        # Batch A/Ci calculated results table
+
+        self.batch_ac_results_table_frame = ttk.LabelFrame(
+            tab,
+            text="Batch A/Ci calculated fitting parameters",
+            padding=5
+        )
+
+        self.batch_ac_results_table_frame.grid(
+            row=3,
+            column=0,
+            columnspan=2,
+            sticky="nsew",
+            padx=10,
+            pady=5
+        )
+
+        self.batch_ac_results_tree = self.create_ac_results_tree(
+            self.batch_ac_results_table_frame,
+            height=10
+        )
+    # ============================================================
+    # FIT AND PLOT BATCH A/Ci CURVES
+    # ============================================================
+
+    # ============================================================
+    # FIT AND PLOT BATCH A/Ci CURVES (GROUPED BY CHANNEL)
+    # ============================================================
+
+    def plot_batch_ac_curves(self):
+        """
+        Fit and plot A/Ci curves grouped by Channel.
+
+        All source files belonging to the same channel are pooled
+        into a single A/Ci curve. Fitting is performed once per
+        channel (not once per source file).
+        """
+
+        if (
+            not hasattr(self, "batch_all_processed_data")
+            or self.batch_all_processed_data is None
+            or len(self.batch_all_processed_data) == 0
+        ):
+            self.batch_ac_result_label.config(
+                text="No batch data available. Run batch processing first."
+            )
+            return
+
+        # --------------------------------------------------------
+        # Combine processed data
+        # --------------------------------------------------------
+        frame = pd.concat(
+            self.batch_all_processed_data,
+            ignore_index=True
+        )
+
+        required = [
+            "Channel",
+            "CO2_exchange_rate",
+            "intercell_CO2_conc_in_gas_phase",
+            "CO2_comp_point",
+        ]
+
+        missing = [col for col in required if col not in frame.columns]
+
+        if missing:
+            self.batch_ac_result_label.config(
+                text=(
+                    "Cannot perform batch A/Ci analysis.\n"
+                    "Missing columns: " + ", ".join(missing)
+                )
+            )
+            return
+
+        # --------------------------------------------------------
+        # Source identity (kept for traceability / export)
+        # --------------------------------------------------------
+        if "source_file" not in frame.columns:
+            if "replicate" in frame.columns:
+                frame["source_file"] = frame["replicate"].astype(str)
+            else:
+                frame["source_file"] = "Unknown source"
+
+        if "source_path" not in frame.columns:
+            frame["source_path"] = frame["source_file"]
+
+        frame["source_file"] = (
+            frame["source_file"].fillna("Unknown source").astype(str)
+        )
+        frame["source_path"] = (
+            frame["source_path"]
+            .fillna(frame["source_file"])
+            .astype(str)
+        )
+        frame["Channel"] = frame["Channel"].astype(str)
+
+        # --------------------------------------------------------
+        # Clear previous plots
+        # --------------------------------------------------------
+        for child in self.batch_ac_plot_frame.winfo_children():
+            child.destroy()
+
+        if hasattr(self, "fig_batch_ac"):
+            plt.close(self.fig_batch_ac)
+
+        # --------------------------------------------------------
+        # GROUP BY CHANNEL ONLY (pool all source files)
+        # --------------------------------------------------------
+        grouped = list(
+            frame.groupby(
+                ["Channel"],
+                sort=True,
+                dropna=False
+            )
+        )
+
+        if not grouped:
+            self.batch_ac_result_label.config(
+                text="No channel groups available."
+            )
+            return
+
+        n_groups = len(grouped)
+
+        # --------------------------------------------------------
+        # Create vertically stacked plots (one per channel)
+        # --------------------------------------------------------
+        self.fig_batch_ac, axes = plt.subplots(
+            n_groups,
+            1,
+            figsize=(10, max(4.0, 3.8 * n_groups)),
+            dpi=100,
+            squeeze=False
+        )
+
+        self.axes_batch_ac = [row[0] for row in axes]
+
+        self.canvas_batch_ac = FigureCanvasTkAgg(
+            self.fig_batch_ac,
+            master=self.batch_ac_plot_frame
+        )
+        self.canvas_batch_ac.get_tk_widget().pack(
+            fill="both",
+            expand=True
+        )
+
+        results_text = []
+        fit_rows = []
+        curve_rows = []
+
+        # --------------------------------------------------------
+        # Fit each channel independently
+        # --------------------------------------------------------
+        for ax, (channel_info, subset) in zip(
+            self.axes_batch_ac,
+            grouped
+        ):
+            # groupby on a single key returns a scalar tuple
+            channel = channel_info[0] if isinstance(
+                channel_info, tuple
+            ) else channel_info
+
+            # Number of source files pooled into this channel
+            n_sources = (
+                subset["source_file"].nunique()
+                if "source_file" in subset.columns
+                else 1
+            )
+
+            # ----------------------------------------------------
+            # Plot configuration
+            # ----------------------------------------------------
+            ax.set_title(
+                f"Channel {channel} "
+                f"(pooled across {n_sources} source file"
+                f"{'s' if n_sources != 1 else ''})",
+                loc="left",
+                fontsize=10,
+                fontweight="bold"
+            )
+
+            ax.set_xlabel(
+                "Intercellular CO₂ concentration, "
+                "Ci (µmol mol⁻¹)"
+            )
+            ax.set_ylabel(
+                "Net CO₂ assimilation, "
+                "A (µmol m⁻² s⁻¹)"
+            )
+            ax.grid(True, alpha=0.25)
+
+            # ----------------------------------------------------
+            # Tag source identity for valid points (for coloring)
+            # ----------------------------------------------------
+            _subset_valid = subset.dropna(
+                subset=[
+                    "CO2_exchange_rate",
+                    "intercell_CO2_conc_in_gas_phase",
+                ],
+                how="any",
+            )
+            _valid_sources = _subset_valid["source_file"].astype(str).values
+
+            # ----------------------------------------------------
+            # Fit pooled channel data
+            # ----------------------------------------------------
+            result = self.fit_ac_curve(subset)
+
+            if result is None:
+                ax.text(
+                    0.5,
+                    0.5,
+                    "Insufficient valid points or fitting failed",
+                    transform=ax.transAxes,
+                    ha="center",
+                    va="center"
+                )
+
+                results_text.append(
+                    f"Channel {channel} "
+                    f"(pooled, {n_sources} source file(s)): "
+                    "fit failed or insufficient valid data."
+                )
+
+                fit_rows.append({
+                    "Source": "Pooled",
+                    "Replicate": "Batch",
+                    "Channel": channel,
+                    "n_sources": n_sources,
+                    "PARi": np.nan,
+                    "Vcmax": np.nan,
+                    "Rd": np.nan,
+                    "Gamma": np.nan,
+                    "R2": np.nan,
+                    "Ci_min": np.nan,
+                    "Ci_max": np.nan,
+                    "n": 0,
+                    "Status": "Fit failed"
+                })
+                continue
+
+            # ----------------------------------------------------
+            # Experimental observations — colored by source file
+            # ----------------------------------------------------
+            ci = result["Ci"]
+
+            # Align source labels with the fitted points.
+            # fit_ac_curve may drop invalid rows, so if the counts match
+            # we use the valid-source labels directly; otherwise fall
+            # back to a single "Observed" series.
+            if len(_valid_sources) == len(ci):
+                source_labels = _valid_sources
+            else:
+                source_labels = np.array(["Unknown"] * len(ci))
+
+            unique_sources = list(dict.fromkeys(source_labels))
+            palette = get_palette_colors("tab10", max(len(unique_sources), 1))
+
+            for i, src in enumerate(unique_sources):
+                mask = source_labels == src
+                ax.scatter(
+                    ci[mask],
+                    result["A_obs"][mask],
+                    s=25,
+                    alpha=0.8,
+                    color=palette[i % len(palette)],
+                    label=f"{src} (n={int(mask.sum())})",
+                )
+
+            # ----------------------------------------------------
+            # Fitted Farquhar curve
+            # ----------------------------------------------------
+            ci_line = np.linspace(
+                float(np.min(ci)),
+                float(np.max(ci)),
+                200
+            )
+
+            a_line = self._farquhar_rubisco(
+                ci_line,
+                result["Vcmax"],
+                result["Rd"],
+                result["gamma"]
+            )
+
+            ax.plot(
+                ci_line,
+                a_line,
+                linewidth=2,
+                label="Farquhar fit"
+            )
+
+            ax.legend(fontsize=8, loc="best")
+
+            # ----------------------------------------------------
+            # Fit quality assessment
+            # ----------------------------------------------------
+            status = "OK"
+
+            if (
+                result["Ci_range"] < 100
+                or not np.isfinite(result["R2"])
+                or result["R2"] < 0.7
+            ):
+                status = (
+                    "WEAK - not a reliable CO2 response curve"
+                )
+
+            results_text.append(
+                f"Channel {channel} "
+                f"(pooled, {n_sources} source file(s)): "
+                f"Vcmax={result['Vcmax']:.2f}, "
+                f"Rd={result['Rd']:.2f}, "
+                f"R²={result['R2']:.3f}, "
+                f"Ci range={result['Ci_range']:.1f}, "
+                f"n={result['n']} [{status}]"
+            )
+
+            # ----------------------------------------------------
+            # Record successful fit parameters
+            # ----------------------------------------------------
+            fit_rows.append({
+                "Source": "Pooled",
+                "Replicate": "Batch",
+                "Channel": channel,
+                "n_sources": n_sources,
+                "PARi": np.nan,
+                "Vcmax": result["Vcmax"],
+                "Rd": result["Rd"],
+                "Gamma": result["gamma"],
+                "R2": result["R2"],
+                "Ci_min": float(np.min(result["Ci"])),
+                "Ci_max": float(np.max(result["Ci"])),
+                "n": result["n"],
+                "Status": status
+            })
+
+            # ----------------------------------------------------
+            # Record observed and fitted curve points
+            # ----------------------------------------------------
+            for ci_value, a_obs, a_fit in zip(
+                result["Ci"],
+                result["A_obs"],
+                result["A_fit"]
+            ):
+                curve_rows.append({
+                    "Source": "Pooled",
+                    "Channel": channel,
+                    "PARi": np.nan,
+                    "Ci": ci_value,
+                    "A_observed": a_obs,
+                    "A_fitted": a_fit
+                })
+
+        # --------------------------------------------------------
+        # Final layout
+        # --------------------------------------------------------
+        self.fig_batch_ac.tight_layout(h_pad=2.0)
+        self.canvas_batch_ac.draw()
+
+        self.batch_ac_canvas.configure(
+            scrollregion=self.batch_ac_canvas.bbox("all")
+        )
+
+        # --------------------------------------------------------
+        # Display fitting results
+        # --------------------------------------------------------
+        note = (
+            "Batch A/Ci analysis completed.\n"
+            "Data were grouped by Channel and pooled across all "
+            "source files (one fit per channel).\n"
+            "Weak fits are flagged when Ci span <100 µmol mol⁻¹ "
+            "or R² <0.7.\n\n"
+        )
+
+        self.batch_ac_result_label.config(
+            text=note + "\n".join(results_text)
+        )
+
+        # --------------------------------------------------------
+        # Store results for download/export
+        # --------------------------------------------------------
+        self.batch_ac_fit_results_df = pd.DataFrame(fit_rows)
+        self.batch_ac_curve_data_df = pd.DataFrame(curve_rows)
+        self.batch_ac_figure = self.fig_batch_ac
+        self.batch_ac_curve_results = {
+            "summary": self.batch_ac_fit_results_df,
+            "curves": self.batch_ac_curve_data_df,
+            "params": self.batch_ac_fit_results_df.to_dict(
+                orient="records"
+            ),
+            "channels": sorted(
+                self.batch_ac_fit_results_df["Channel"]
+                .astype(str)
+                .unique()
+            ) if not self.batch_ac_fit_results_df.empty else [],
+            "metric": "A/Ci",
+            "figure": self.fig_batch_ac
+        }    # ============================================================
+    # DOWNLOAD BATCH A/Ci FIGURE
+    # ============================================================
+    def download_batch_ac_plots(self):
+        """Export the currently displayed batch A/Ci figure (no data)."""
+        fig = (getattr(self, "batch_ac_figure", None)
+            or getattr(self, "fig_batch_ac", None))
+        if fig is None:
+            self._safe_messagebox(
+                "info", "Batch A/Ci plot",
+                "Generate the batch A/Ci plot before downloading it."
+            )
+            return
+
+        filename = filedialog.asksaveasfilename(
+            title="Save Batch A/Ci plot",
+            defaultextension=".png",
+            filetypes=[("PNG image", "*.png"),
+                    ("PDF document", "*.pdf"),
+                    ("SVG image", "*.svg")],
+            initialfile="Batch_ACi_curves"
+        )
+        if not filename:
+            return
+
+        try:
+            # Force a canvas draw so the saved image reflects the on-screen figure
+            try:
+                fig.canvas.draw()
+            except Exception:
+                pass
+
+            lower = filename.lower()
+            if lower.endswith(".pdf"):
+                fig.savefig(filename, format="pdf", bbox_inches="tight")
+            elif lower.endswith(".svg"):
+                fig.savefig(filename, format="svg", bbox_inches="tight")
+            else:
+                fig.savefig(filename, format="png", dpi=150, bbox_inches="tight")
+
+            self._safe_messagebox(
+                "info", "Success",
+                f"Batch A/Ci plot saved:\n{filename}"
+            )
+        except Exception as e:
+            self._safe_messagebox(
+                "error", "Export error",
+                f"Could not save batch A/Ci plot:\n{e}"
+            )
+    
     def show_wuei_dist_placeholder_message(self):
         """Show placeholder message in WUEi distribution tab before batch processing"""
         for widget in self.wuei_dist_scrollable_frame.winfo_children():
@@ -12528,6 +13126,17 @@ class GasExchangeApp:
             # Also add replicate identifier to track per-replicate data if needed
             df['replicate'] = result['replicate']
 
+            # Preserve the original source file for independent A/Ci analysis
+            source_path = result.get('filepath', '')
+
+            df['source_path'] = str(source_path)
+
+            df['source_file'] = (
+                os.path.basename(str(source_path))
+                if source_path
+                else str(result['replicate'])
+            )
+
             # IMPORTANT: Round time_repeated to avoid floating point precision issues
             if 'time_repeated' in df.columns:
                 # Round to 6 decimal places to ensure times that should be equal are treated as equal
@@ -12568,7 +13177,7 @@ class GasExchangeApp:
 
         # Calculate statistics for each metric by BASE CHANNEL NAME and time_repeated
         numeric_columns = combined_df.select_dtypes(include=[np.number]).columns.tolist()
-        exclude_columns = ['Channel', 'replicate', 'Channel_original', 'time_sec', 'time_full_sec', 'time_full_minutes']
+        exclude_columns = ['Channel','replicate','Channel_original','source_file','source_path','time_sec','time_full_sec','time_full_minutes']
         metric_columns = [col for col in numeric_columns if col not in exclude_columns]
 
         # Group by Base Channel and time_repeated
@@ -16651,6 +17260,13 @@ Commercial use inquiries should be directed to the email above.
         controls.grid(row=1, column=0, columnspan=2, sticky="ew", padx=8, pady=5)
         ttk.Button(controls, text="Fit & Plot A/Ci by Channel",
                    command=self.plot_ac_curve).pack(side="left", padx=(0, 10))
+        ttk.Button(controls, text="Download A/Ci Plot",
+                   command=self.download_individual_ac_plot).pack(side="left", padx=(0, 10))
+        ttk.Button(controls, text="Download A/Ci Results",
+                   command=self.download_individual_ac_results).pack(side="left", padx=(0, 10))
+        ttk.Button(controls, text="View A/Ci Results Table",
+                   command=self.show_individual_ac_results_table).pack(side="left", padx=(0, 10))
+
         self.ac_result_label = ttk.Label(
             tab,
             text=("Each channel is fitted separately. If several PARi values are present, "
@@ -16659,6 +17275,26 @@ Commercial use inquiries should be directed to the email above.
         )
         self.ac_result_label.grid(row=2, column=0, columnspan=2,
                                   sticky="ew", padx=10, pady=(2, 8))
+        
+        # Calculated A/Ci fitting results table
+        self.ac_results_table_frame = ttk.LabelFrame(
+            tab,
+            text="Calculated A/Ci fitting parameters",
+            padding=5
+        )
+
+        self.ac_results_table_frame.grid(
+            row=3,
+            column=0,
+            columnspan=2,
+            sticky="nsew",
+            padx=10,
+            pady=5
+        )
+
+        self.ac_results_tree = self.create_ac_results_tree(
+            self.ac_results_table_frame
+        )
 
     @staticmethod
     def _farquhar_rubisco(ci, vcmax, rd, gamma):
@@ -16755,6 +17391,9 @@ Commercial use inquiries should be directed to the email above.
         self.canvas_ac.get_tk_widget().pack(fill="both", expand=True)
 
         results_text = []
+        fit_rows = []
+        curve_rows = []
+        
         for ax, channel in zip(self.axes_ac, channels):
             channel_frame = frame[frame["Channel"] == channel]
             channel_label = str(channel)
@@ -16773,10 +17412,35 @@ Commercial use inquiries should be directed to the email above.
                 result = self.fit_ac_curve(subset)
                 pari_label = "PARi not set" if pari is None else f"PARi {float(pari):g}"
                 if result is None:
+
+                    fit_rows.append({
+                        "Source": (
+                            os.path.basename(self.file_path_var.get())
+                            if hasattr(self, "file_path_var")
+                            and self.file_path_var.get()
+                            else "Individual"
+                        ),
+                        "Replicate": "Individual",
+                        "Channel": channel_label,
+                        "PARi": pari if pari is not None else np.nan,
+                        "Vcmax": np.nan,
+                        "Rd": np.nan,
+                        "Gamma": np.nan,
+                        "R2": np.nan,
+                        "Ci_min": np.nan,
+                        "Ci_max": np.nan,
+                        "n": 0,
+                        "Status": "Fit failed"
+                    })
+
                     results_text.append(
-                        f"Channel {channel_label} | {pari_label}: insufficient valid points or fit failed."
+                        f"Channel {channel_label} | {pari_label}: "
+                        "insufficient valid points or fit failed."
                     )
+
                     continue
+
+                channel_has_fit = True
 
                 channel_has_fit = True
                 ci = result["Ci"]
@@ -16792,6 +17456,62 @@ Commercial use inquiries should be directed to the email above.
                 status = "OK"
                 if result["Ci_range"] < 100 or not np.isfinite(result["R2"]) or result["R2"] < 0.7:
                     status = "WEAK — not a reliable CO₂-response curve"
+                
+                # ------------------------------------------------
+                # Save successfully calculated fitting parameters
+                # ------------------------------------------------
+
+                fit_rows.append({
+
+                    "Source": (
+                        os.path.basename(self.file_path_var.get())
+                        if hasattr(self, "file_path_var")
+                        and self.file_path_var.get()
+                        else "Individual"
+                    ),
+
+                    "Replicate": "Individual",
+                    "Channel": channel_label,
+                    "PARi": pari if pari is not None else np.nan,
+
+                    "Vcmax": result["Vcmax"],
+                    "Rd": result["Rd"],
+                    "Gamma": result["gamma"],
+                    "R2": result["R2"],
+
+                    "Ci_min": float(np.min(result["Ci"])),
+                    "Ci_max": float(np.max(result["Ci"])),
+
+                    "n": result["n"],
+                    "Status": status
+                })
+
+                # ------------------------------------------------
+                # Save observed and fitted curve points
+                # ------------------------------------------------
+
+                for ci_value, a_obs, a_fit in zip(
+                    result["Ci"],
+                    result["A_obs"],
+                    result["A_fit"]
+                ):
+
+                    curve_rows.append({
+
+                        "Source": (
+                            os.path.basename(self.file_path_var.get())
+                            if hasattr(self, "file_path_var")
+                            and self.file_path_var.get()
+                            else "Individual"
+                        ),
+
+                        "Channel": channel_label,
+                        "PARi": pari if pari is not None else np.nan,
+
+                        "Ci": ci_value,
+                        "A_observed": a_obs,
+                        "A_fitted": a_fit
+                    })
                 results_text.append(
                     f"Channel {channel_label} | {pari_label}: "
                     f"Vcmax={result['Vcmax']:.2f}, Rd={result['Rd']:.2f}, "
@@ -16816,6 +17536,985 @@ Commercial use inquiries should be directed to the email above.
         self.ac_result_label.config(
             text=note + ("\n".join(results_text) if results_text else "No fit possible.")
         )
+
+        # Store calculated results
+        self.ac_fit_results_df = pd.DataFrame(fit_rows)
+        self.ac_curve_data_df  = pd.DataFrame(curve_rows)
+
+        # Display calculated parameters
+        self.populate_ac_results_tree(
+            self.ac_results_tree,
+            self.ac_fit_results_df
+        )
+
+        # ─────────────────────────────────────────────────────────────
+        # Store results so download_individual_ac_results / table view work
+        # ─────────────────────────────────────────────────────────────
+        self.ac_curve_figure = self.fig_ac
+        self.ac_curve_results = {
+            # fit parameters: one row per Channel × PARi (Vcmax, Rd, R2, ...)
+            'summary':  self.ac_fit_results_df,
+            # per-point observed/fitted curves
+            'curves':   self.ac_curve_data_df,
+            # flat dict of fit params for the *_params.csv export
+            'params':   self.ac_fit_results_df.to_dict(orient='records'),
+            # channels actually plotted (local variable is `channels`)
+            'channels': [str(c) for c in channels],
+            'metric':   'A/Ci',
+            'figure':   self.fig_ac,
+        }
+
+    def download_individual_ac_plot(self):
+        """Export the currently displayed individual A/Ci figure."""
+
+        fig = getattr(self, "fig_ac", None)
+
+        if fig is None:
+            messagebox.showinfo(
+                "A/Ci plot",
+                "Generate the individual A/Ci plot before downloading it."
+            )
+            return
+
+        self.download_plot(fig, "Individual A-Ci Curve")
+    
+
+    # ============================================================
+    # A/Ci RESULTS TABLE UTILITIES
+    # ============================================================
+
+
+    def populate_ac_results_tree(self, tree, dataframe):
+        """Display calculated A/Ci fitting results."""
+
+        for item in tree.get_children():
+            tree.delete(item)
+
+        if dataframe is None or dataframe.empty:
+            return
+
+        columns = tree["columns"]
+
+        for _, row in dataframe.iterrows():
+
+            values = []
+
+            for col in columns:
+
+                value = row.get(col, "")
+
+                if pd.isna(value):
+                    value = ""
+
+                elif isinstance(value, (float, np.floating)):
+                    value = f"{value:.3f}"
+
+                else:
+                    value = str(value)
+
+                values.append(value)
+
+            tree.insert(
+                "",
+                "end",
+                values=values
+            )
+
+    
+    # ============================================================
+    # SAFE MESSAGEBOX HELPER
+    # ============================================================
+
+    def _safe_messagebox(self, kind, title, message, **kwargs):
+        """
+        Show a Tk messagebox without raising if the window is
+        unavailable (e.g. during shutdown or in a headless test).
+
+        Parameters
+        ----------
+        kind : str
+            One of 'info', 'error', 'warning', 'question'.
+        title : str
+            Dialog title.
+        message : str
+            Dialog body text.
+        """
+        try:
+            kind = str(kind).lower()
+            if kind == "error":
+                messagebox.showerror(title, message, **kwargs)
+            elif kind == "warning":
+                messagebox.showwarning(title, message, **kwargs)
+            elif kind == "question":
+                return messagebox.askyesno(title, message, **kwargs)
+            else:
+                messagebox.showinfo(title, message, **kwargs)
+        except Exception as exc:
+            # Never let the dialog itself crash the callback
+            print(f"[messagebox:{kind}] {title}: {message} ({exc})")
+
+    def export_ac_results(self, summary_df, curve_df, title):
+        """Export A/Ci fit summary and fitted curve data."""
+
+        if summary_df is None or summary_df.empty:
+            messagebox.showinfo(
+                "A/Ci Results",
+                "Generate the A/Ci fits before downloading the results."
+            )
+            return
+
+        filename = filedialog.asksaveasfilename(
+            title="Export A/Ci calculated results",
+            defaultextension=".xlsx",
+            filetypes=[
+                ("Excel workbook", "*.xlsx"),
+                ("CSV file - fit summary", "*.csv")
+            ],
+            initialfile=title
+        )
+
+        if not filename:
+            return
+
+        try:
+
+            if filename.lower().endswith(".csv"):
+
+                summary_df.to_csv(
+                    filename,
+                    index=False,
+                    encoding="utf-8-sig"
+                )
+
+            else:
+
+                with pd.ExcelWriter(filename, engine="openpyxl") as writer:
+
+                    summary_df.to_excel(
+                        writer,
+                        sheet_name="Fit_summary",
+                        index=False
+                    )
+
+                    if curve_df is not None and not curve_df.empty:
+
+                        curve_df.to_excel(
+                            writer,
+                            sheet_name="Curve_data",
+                            index=False
+                        )
+
+            messagebox.showinfo(
+                "Success",
+                f"A/Ci results exported successfully:\n{filename}"
+            )
+
+        except Exception as e:
+
+            messagebox.showerror(
+                "Export error",
+                f"Could not export A/Ci results:\n{str(e)}"
+            )
+
+    def create_ac_results_tree(self, parent, columns=None, **kwargs):
+        """
+        Create a ttk.Treeview widget for displaying AC (A-Ci curve) results.
+
+        Parameters
+        ----------
+        parent : widget
+            Parent container (frame) to place the tree in.
+        columns : list of str, optional
+            Column identifiers. Defaults to a standard AC-results column set.
+        **kwargs :
+            Optional Treeview options (height, selectmode, show, etc.).
+        """
+        if columns is None:
+            columns = (
+                'channel', 'ci', 'an', 'gs', 'vcmax', 'jmax',
+                'rd', 'rmse', 'r2', 'n_points'
+            )
+
+        # Column display configuration
+        col_config = {
+            'channel':  ('Channel',    80,  'center'),
+            'ci':       ('Ci (µmol/mol)', 110, 'center'),
+            'an':       ('An (µmol/m²/s)', 120, 'center'),
+            'gs':       ('gs (mol/m²/s)', 110, 'center'),
+            'vcmax':    ('Vcmax',      90,  'center'),
+            'jmax':     ('Jmax',       90,  'center'),
+            'rd':       ('Rd',         80,  'center'),
+            'rmse':     ('RMSE',       80,  'center'),
+            'r2':       ('R²',         80,  'center'),
+            'n_points': ('N points',   80,  'center'),
+        }
+
+        # Container frame (tree + scrollbars)
+        tree_frame = ttk.Frame(parent)
+        tree_frame.columnconfigure(0, weight=1)
+        tree_frame.rowconfigure(0, weight=1)
+
+        tree = ttk.Treeview(
+            tree_frame,
+            columns=columns,
+            show='headings',
+            height=kwargs.pop('height', 12),
+            selectmode=kwargs.pop('selectmode', 'browse'),
+            **kwargs
+        )
+
+        for col in columns:
+            heading, width, anchor = col_config.get(col, (col, 100, 'center'))
+            tree.heading(col, text=heading)
+            tree.column(col, width=width, anchor=anchor, stretch=True)
+
+        # Scrollbars
+        v_scroll = ttk.Scrollbar(tree_frame, orient='vertical', command=tree.yview)
+        h_scroll = ttk.Scrollbar(tree_frame, orient='horizontal', command=tree.xview)
+        tree.configure(yscrollcommand=v_scroll.set, xscrollcommand=h_scroll.set)
+
+        tree.grid(row=0, column=0, sticky=(tk.N, tk.S, tk.E, tk.W))
+        v_scroll.grid(row=0, column=1, sticky=(tk.N, tk.S))
+        h_scroll.grid(row=1, column=0, sticky=(tk.E, tk.W))
+
+        # Keep a reference to the container so callers can grid/pack it
+        tree._container = tree_frame
+
+        return tree
+
+    # ---------------------------------------------------------------------------
+    # AC / A-Ci results: display, copy, download
+    # ---------------------------------------------------------------------------
+
+    def _ac_results_available(self):
+        """True if we have either a results dict or at least a figure."""
+        return (getattr(self, 'ac_curve_results', None) is not None
+                or getattr(self, 'ac_curve_figure', None) is not None
+                or getattr(self, 'individual_ac_results', None) is not None)
+
+
+    def _get_ac_results(self):
+        # 1. canonical dict
+        for attr in ('ac_curve_results', 'individual_ac_results'):
+            res = getattr(self, attr, None)
+            if isinstance(res, dict) and res:
+                summary = res.get('summary')
+                curves  = res.get('curves')
+                has_summary = isinstance(summary, pd.DataFrame) and not summary.empty
+                has_curves  = isinstance(curves,  pd.DataFrame) and not curves.empty
+                if has_summary or has_curves:
+                    return res
+                # dict exists but is empty -> keep looking, do NOT return it
+
+        # 2. DataFrames built by plot_ac_curve
+        fit_df   = getattr(self, 'ac_fit_results_df', None)
+        curve_df = getattr(self, 'ac_curve_data_df', None)
+        fig      = getattr(self, 'ac_curve_figure', None) or getattr(self, 'fig_ac', None)
+
+        fit_ok   = isinstance(fit_df,   pd.DataFrame) and not fit_df.empty
+        curve_ok = isinstance(curve_df, pd.DataFrame) and not curve_df.empty
+
+        if fit_ok or curve_ok:
+            rebuilt = {
+                'summary':  fit_df   if fit_ok   else None,
+                'curves':   curve_df if curve_ok else None,
+                'params':   fit_df.to_dict(orient='records') if fit_ok else {},
+                'channels': sorted(set(
+                    fit_df['Channel'].astype(str).unique()
+                )) if fit_ok and 'Channel' in fit_df.columns else [],
+                'metric':   'A/Ci',
+                'figure':   fig,
+            }
+            self.ac_curve_results = rebuilt
+            return rebuilt
+
+        # 3. reconstruct from figure
+        if fig is not None:
+            rebuilt = self._rebuild_ac_results_from_figure(fig)
+            if rebuilt:
+                self.ac_curve_results = rebuilt
+                return rebuilt
+
+        return None
+
+    def _rebuild_ac_results_from_figure(self, fig):
+        """Best-effort reconstruction of an A/Ci table from the plotted artists.
+
+        Reads:
+        - ax.lines      (fitted curves)
+        - ax.collections (scatter: observed points)
+
+        Each series is summarized with slope/intercept/N_points so the
+        table is at least informative, even without Vcmax/Rd/R2.
+        """
+        if fig is None or not getattr(fig, 'axes', None):
+            return None
+
+        rows = []
+        curve_rows = []
+
+        for ax in fig.axes:
+            # --- fitted curves (Line2D) ---
+            for line in ax.get_lines():
+                label = line.get_label() or ''
+                if label.startswith('_'):
+                    continue
+                x = np.asarray(line.get_xdata(), dtype=float)
+                y = np.asarray(line.get_ydata(), dtype=float)
+                mask = np.isfinite(x) & np.isfinite(y)
+                x, y = x[mask], y[mask]
+                if len(x) < 2:
+                    continue
+                try:
+                    slope, intercept = np.polyfit(x, y, 1)
+                except Exception:
+                    slope = intercept = np.nan
+                rows.append({
+                    'Series': label,
+                    'Type': 'fit',
+                    'Slope': slope,
+                    'Intercept': intercept,
+                    'N_points': int(len(x)),
+                    'X_min': float(x.min()),
+                    'X_max': float(x.max()),
+                })
+                for xv, yv in zip(x, y):
+                    curve_rows.append({
+                        'Series': label, 'Type': 'fit',
+                        'Ci': float(xv), 'A': float(yv),
+                    })
+
+            # --- scatter points (PathCollection) ---
+            for coll in ax.collections:
+                try:
+                    offsets = coll.get_offsets()
+                except Exception:
+                    continue
+                if offsets is None or len(offsets) == 0:
+                    continue
+                arr = np.asarray(offsets, dtype=float)
+                x = arr[:, 0]
+                y = arr[:, 1]
+                mask = np.isfinite(x) & np.isfinite(y)
+                x, y = x[mask], y[mask]
+                if len(x) == 0:
+                    continue
+                label = coll.get_label() or ''
+                if label.startswith('_'):
+                    label = f"scatter_{len(rows) + 1}"
+                rows.append({
+                    'Series': label,
+                    'Type': 'observed',
+                    'Slope': np.nan,
+                    'Intercept': np.nan,
+                    'N_points': int(len(x)),
+                    'X_min': float(x.min()),
+                    'X_max': float(x.max()),
+                })
+                for xv, yv in zip(x, y):
+                    curve_rows.append({
+                        'Series': label, 'Type': 'observed',
+                        'Ci': float(xv), 'A': float(yv),
+                    })
+
+        if not rows:
+            return None
+
+        return {
+            'summary':  pd.DataFrame(rows),
+            'curves':   pd.DataFrame(curve_rows) if curve_rows else None,
+            'params':   {},
+            'channels': [],
+            'metric':   'A/Ci',
+            'figure':   fig,
+            'reconstructed': True,
+        }
+    @staticmethod
+    def _fmt_ac_cell(v):
+        if isinstance(v, (float, np.floating)):
+            return f"{v:.4g}"
+        return "" if v is None else str(v)
+
+
+    def _ac_summary_dataframe(self, results):
+        """Extract the tabular part of an AC results dict as a DataFrame."""
+        if results is None:
+            return None
+
+        # direct DataFrame
+        if isinstance(results, pd.DataFrame):
+            return results
+
+        # dict with a known table key
+        for key in ('summary', 'results', 'table', 'ac_results', 'data'):
+            val = results.get(key) if isinstance(results, dict) else None
+            if isinstance(val, pd.DataFrame) and not val.empty:
+                return val
+
+        # dict of per-channel dicts -> rows
+        if isinstance(results, dict):
+            rows = []
+            for ch, vals in results.items():
+                if isinstance(vals, dict):
+                    row = {'Channel': ch}
+                    row.update(vals)
+                    rows.append(row)
+            if rows:
+                return pd.DataFrame(rows)
+
+        return None
+
+
+    # ---------------------------------------------------------------------------
+    # Copyable table popup
+    # ---------------------------------------------------------------------------
+
+    def show_individual_ac_results_table(self):
+        results = self._get_ac_results()
+        if results is None:
+            self._safe_messagebox(
+                "info", "A/Ci Results",
+                "No A/Ci results available. Run 'Fit & Plot A/Ci by Channel' first."
+            )
+            return
+
+        results = self._get_ac_results()
+        df = self._ac_summary_dataframe(results)
+        if df is None or df.empty:
+            messagebox.showinfo(
+                "No Table",
+                "An AC curve plot exists, but no tabular data could be recovered.")
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("A/Ci Curve Results")
+        win.transient(self.root)
+        win.geometry("950x420")
+
+        frame = ttk.Frame(win, padding=10)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        cols = list(df.columns)
+        tree = ttk.Treeview(frame, columns=cols, show='headings', height=16)
+        for c in cols:
+            tree.heading(c, text=str(c))
+            tree.column(c, width=130, anchor='center')
+
+        for _, row in df.iterrows():
+            tree.insert('', tk.END,
+                        values=[self._fmt_ac_cell(v) for v in row.values])
+
+        # Wire copy/select-all/right-click (reuses the same clipboard flow as
+        # setup_text_copy_menu)
+        self._bind_tree_copy(tree)
+
+        vsb = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        hsb = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+
+        tree.grid(row=0, column=0, sticky='nsew')
+        vsb.grid(row=0, column=1, sticky='ns')
+        hsb.grid(row=1, column=0, sticky='ew')
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+
+        btn_frame = ttk.Frame(win, padding=(10, 0, 10, 10))
+        btn_frame.pack(fill=tk.X)
+
+        def copy_all():
+            self._copy_whole_tree(tree)
+            if getattr(self, 'slider_info_label', None) is not None:
+                self.slider_info_label.config(
+                    text="  A/Ci results copied to clipboard", foreground="green")
+                self.root.after(2000, lambda: self.slider_info_label.config(
+                    text="Enter values, then click 'Apply Changes'",
+                    foreground="blue"))
+
+        def save_csv():
+            path = filedialog.asksaveasfilename(
+                defaultextension=".csv",
+                filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+                initialfile="aci_curve_results.csv")
+            if path:
+                df.to_csv(path, index=False)
+                messagebox.showinfo("Saved", f"Table saved to:\n{path}")
+
+        def copy_row(event):
+            sel = tree.selection()
+            if not sel:
+                return
+            vals = tree.item(sel[0], 'values')
+            self.root.clipboard_clear()
+            self.root.clipboard_append('\t'.join(str(v) for v in vals))
+            self.root.update()
+
+        ttk.Button(btn_frame, text="Copy Table (TSV)",
+                command=copy_all).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btn_frame, text="Save CSV...",
+                command=save_csv).pack(side=tk.LEFT, padx=4)
+        ttk.Button(btn_frame, text="Close",
+                command=win.destroy).pack(side=tk.RIGHT, padx=4)
+
+        tree.bind('<Double-1>', copy_row)
+    
+    def _bind_tree_copy(self, tree, *, tsv_formatter=None):
+        """
+        Wire Ctrl+C / Ctrl+A and a right-click menu on a Treeview, reusing the
+        same clipboard flow as setup_text_copy_menu().
+
+        tsv_formatter: optional callable(row_values_list) -> str
+                    default is '\t'.join(str(v) for v in values)
+        """
+        if tsv_formatter is None:
+            tsv_formatter = lambda vals: '\t'.join(str(v) for v in vals)
+
+        def _selected_tsv():
+            sel = tree.selection()
+            if not sel:
+                return ''
+            rows = []
+            for iid in sel:
+                rows.append(tsv_formatter(tree.item(iid, 'values')))
+            return '\n'.join(rows)
+
+        def _copy_selection(event=None):
+            text = _selected_tsv()
+            if not text:
+                return 'break'
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.root.update()      # X11 needs this to persist the clipboard
+            return 'break'
+
+        def _select_all(event=None):
+            tree.selection_set(tree.get_children())
+            return 'break'
+
+        tree.bind('<Control-c>', _copy_selection)
+        tree.bind('<Control-C>', _copy_selection)   # caps lock
+        tree.bind('<Control-a>', _select_all)
+        tree.bind('<Control-A>', _select_all)
+
+        # Right-click menu (same items as setup_text_copy_menu, adapted)
+        menu = tk.Menu(tree, tearoff=0)
+        menu.add_command(label="Copy selected rows",
+                        command=lambda: _copy_selection())
+        menu.add_command(label="Select all",
+                        command=lambda: _select_all())
+        menu.add_separator()
+        menu.add_command(label="Copy whole table",
+                        command=lambda: self._copy_whole_tree(tree))
+
+        def _popup(event):
+            iid = tree.identify_row(event.y)
+            if iid and iid not in tree.selection():
+                tree.selection_set(iid)
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+
+        tree.bind('<Button-3>', _popup)   # Windows/Linux right click
+        tree.bind('<Button-2>', _popup)   # macOS often maps to button 2
+        tree._copy_menu = menu            # keep a reference
+
+    def _copy_whole_tree(self, tree):
+        """Copy every row of a Treeview as TSV (header + rows)."""
+        cols = list(tree['columns'])
+        lines = ['\t'.join(str(c) for c in cols)]
+        for iid in tree.get_children():
+            vals = tree.item(iid, 'values')
+            lines.append('\t'.join(str(v) for v in vals))
+        self.root.clipboard_clear()
+        self.root.clipboard_append('\n'.join(lines))
+        self.root.update()
+
+
+    # ---------------------------------------------------------------------------
+    # The single, correct download method
+    # ---------------------------------------------------------------------------
+
+    def download_individual_ac_results(self):
+        """Export the A/Ci fit summary and observed/fitted curve points (no plot)."""
+        results = self._get_ac_results()
+        if results is None:
+            self._safe_messagebox(
+                "info", "A/Ci Results",
+                "No A/Ci results available. Run 'Fit & Plot A/Ci by Channel' first."
+            )
+            return
+
+        summary = results.get("summary")
+        curves  = results.get("curves")
+
+        has_summary = isinstance(summary, pd.DataFrame) and not summary.empty
+        has_curves  = isinstance(curves,  pd.DataFrame) and not curves.empty
+        if not (has_summary or has_curves):
+            self._safe_messagebox(
+                "info", "A/Ci Results",
+                "No calculated A/Ci table is available to export."
+            )
+            return
+
+        filename = filedialog.asksaveasfilename(
+            title="Export A/Ci calculated results",
+            defaultextension=".txt",
+            filetypes=[
+                ("Text file", "*.txt"),
+                ("CSV file",  "*.csv"),
+                ("Excel workbook", "*.xlsx"),
+                ("All files", "*.*"),
+            ],
+            initialfile="ACi_results"
+        )
+        if not filename:
+            return
+
+        try:
+            lower = filename.lower()
+
+            if lower.endswith(".csv"):
+                # CSV = fit summary only (or both concatenated with a separator)
+                summary.to_csv(filename, index=False, encoding="utf-8-sig")
+                self._safe_messagebox(
+                    "info", "Success",
+                    f"A/Ci fit summary exported:\n{filename}"
+                )
+                return
+
+            if lower.endswith(".xlsx"):
+                with pd.ExcelWriter(filename, engine="openpyxl") as writer:
+                    if has_summary:
+                        summary.to_excel(writer, sheet_name="Fit_summary", index=False)
+                    if has_curves:
+                        curves.to_excel(writer, sheet_name="Curve_data", index=False)
+                self._safe_messagebox(
+                    "info", "Success",
+                    f"A/Ci results exported:\n{filename}"
+                )
+                return
+
+            # ---- default: plain text report --------------------------------
+            lines = []
+            lines.append("A/Ci curve fitting results")
+            lines.append("=" * 70)
+            lines.append("")
+
+            if has_summary:
+                lines.append("FIT SUMMARY  (one row per Channel x PARi)")
+                lines.append("-" * 70)
+                cols = list(summary.columns)
+                lines.append("\t".join(str(c) for c in cols))
+                for _, row in summary.iterrows():
+                    vals = []
+                    for c in cols:
+                        v = row.get(c, "")
+                        if pd.isna(v):
+                            vals.append("")
+                        elif isinstance(v, (float, np.floating)):
+                            vals.append(f"{float(v):.6g}")
+                        else:
+                            vals.append(str(v))
+                    lines.append("\t".join(vals))
+                lines.append("")
+
+            if has_curves:
+                lines.append("CURVE DATA  (observed and fitted points)")
+                lines.append("-" * 70)
+                cols = list(curves.columns)
+                lines.append("\t".join(str(c) for c in cols))
+                for _, row in curves.iterrows():
+                    vals = []
+                    for c in cols:
+                        v = row.get(c, "")
+                        if pd.isna(v):
+                            vals.append("")
+                        elif isinstance(v, (float, np.floating)):
+                            vals.append(f"{float(v):.6g}")
+                        else:
+                            vals.append(str(v))
+                    lines.append("\t".join(vals))
+
+            with open(filename, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines))
+
+            self._safe_messagebox(
+                "info", "Success",
+                f"A/Ci results exported:\n{filename}"
+            )
+
+        except Exception as e:
+            self._safe_messagebox(
+                "error", "Export error",
+                f"Could not export A/Ci results:\n{e}"
+            )
+
+    def _get_batch_ac_results(self):
+        for attr in ('batch_ac_curve_results', 'batch_ac_analysis_results',
+                    'batch_individual_ac_results'):
+            res = getattr(self, attr, None)
+            if isinstance(res, dict) and res:
+                summary = res.get('summary')
+                curves  = res.get('curves')
+                has_summary = isinstance(summary, pd.DataFrame) and not summary.empty
+                has_curves  = isinstance(curves,  pd.DataFrame) and not curves.empty
+                if has_summary or has_curves:
+                    return res
+
+        fit_df   = getattr(self, 'batch_ac_fit_results_df', None)
+        curve_df = getattr(self, 'batch_ac_curve_data_df', None)
+        fig      = getattr(self, 'batch_ac_figure', None)
+
+        fit_ok   = isinstance(fit_df,   pd.DataFrame) and not fit_df.empty
+        curve_ok = isinstance(curve_df, pd.DataFrame) and not curve_df.empty
+
+        if fit_ok or curve_ok:
+            rebuilt = {
+                'summary':  fit_df   if fit_ok   else None,
+                'curves':   curve_df if curve_ok else None,
+                'params':   fit_df.to_dict(orient='records') if fit_ok else {},
+                'channels': sorted(set(
+                    fit_df['Channel'].astype(str).unique()
+                )) if fit_ok and 'Channel' in fit_df.columns else [],
+                'metric':   'A/Ci',
+                'figure':   fig,
+            }
+            self.batch_ac_curve_results = rebuilt
+            return rebuilt
+
+        if fig is not None:
+            rebuilt = self._rebuild_ac_results_from_figure(fig)
+            if rebuilt:
+                self.batch_ac_curve_results = rebuilt
+                return rebuilt
+
+        return None
+
+    def download_batch_ac_results(self):
+        """Export batch A/Ci fit summary + curve points (NOT the figure)."""
+        results = self._get_batch_ac_results()
+        if results is None:
+            self._safe_messagebox(
+                "info", "Batch A/Ci Results",
+                "No batch A/Ci results available. Run the batch A/Ci analysis first."
+            )
+            return
+
+        summary = results.get("summary")
+        curves  = results.get("curves")
+        has_summary = isinstance(summary, pd.DataFrame) and not summary.empty
+        has_curves  = isinstance(curves,  pd.DataFrame) and not curves.empty
+        if not (has_summary or has_curves):
+            self._safe_messagebox(
+                "info", "Batch A/Ci Results",
+                "No batch A/Ci table is available to export."
+            )
+            return
+
+        filename = filedialog.asksaveasfilename(
+            title="Export batch A/Ci calculated results",
+            defaultextension=".txt",
+            filetypes=[
+                ("Text file", "*.txt"),
+                ("CSV file - fit summary", "*.csv"),
+                ("Excel workbook", "*.xlsx"),
+                ("All files", "*.*"),
+            ],
+            initialfile="Batch_ACi_results"
+        )
+        if not filename:
+            return
+
+        try:
+            lower = filename.lower()
+
+            if lower.endswith(".csv"):
+                summary.to_csv(filename, index=False, encoding="utf-8-sig")
+                self._safe_messagebox("info", "Success",
+                                    f"Batch A/Ci fit summary exported:\n{filename}")
+                return
+
+            if lower.endswith(".xlsx"):
+                with pd.ExcelWriter(filename, engine="openpyxl") as writer:
+                    if has_summary:
+                        summary.to_excel(writer, sheet_name="Fit_summary", index=False)
+                    if has_curves:
+                        curves.to_excel(writer, sheet_name="Curve_data", index=False)
+                self._safe_messagebox("info", "Success",
+                                    f"Batch A/Ci results exported:\n{filename}")
+                return
+
+            # default: plain-text report with both tables
+            lines = ["Batch A/Ci curve fitting results", "=" * 70, ""]
+
+            if has_summary:
+                lines += ["FIT SUMMARY  (one row per File x Channel x PARi)", "-" * 70]
+                cols = list(summary.columns)
+                lines.append("\t".join(str(c) for c in cols))
+                for _, row in summary.iterrows():
+                    vals = []
+                    for c in cols:
+                        v = row.get(c, "")
+                        if pd.isna(v):
+                            vals.append("")
+                        elif isinstance(v, (float, np.floating)):
+                            vals.append(f"{float(v):.6g}")
+                        else:
+                            vals.append(str(v))
+                    lines.append("\t".join(vals))
+                lines.append("")
+
+            if has_curves:
+                lines += ["CURVE DATA  (observed and fitted points)", "-" * 70]
+                cols = list(curves.columns)
+                lines.append("\t".join(str(c) for c in cols))
+                for _, row in curves.iterrows():
+                    vals = []
+                    for c in cols:
+                        v = row.get(c, "")
+                        if pd.isna(v):
+                            vals.append("")
+                        elif isinstance(v, (float, np.floating)):
+                            vals.append(f"{float(v):.6g}")
+                        else:
+                            vals.append(str(v))
+                    lines.append("\t".join(vals))
+
+            with open(filename, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines))
+
+            self._safe_messagebox("info", "Success",
+                                f"Batch A/Ci results exported:\n{filename}")
+
+        except Exception as e:
+            self._safe_messagebox("error", "Export error",
+                                f"Could not export batch A/Ci results:\n{e}")
+        
+    def populate_ac_results_tree(self, tree=None, results=None, *args, **kwargs):
+        """
+        Populate the AC results Treeview with rows from the AC analysis results.
+
+        Accepts flexible arguments because callers vary:
+        - populate_ac_results_tree(tree, results)
+        - populate_ac_results_tree(results)          # uses self.ac_results_tree
+        - populate_ac_results_tree(tree, df)
+        - extra positional/keyword args are ignored safely.
+        """
+        # Resolve the tree widget
+        if tree is None or not hasattr(tree, 'insert'):
+            # Caller may have passed results as the first positional arg
+            if tree is not None and results is None:
+                results = tree
+            tree = getattr(self, 'ac_results_tree', None)
+
+        if tree is None or not hasattr(tree, 'insert'):
+            print("populate_ac_results_tree: no Treeview available")
+            return
+
+        # If results weren't passed explicitly, try to find them on self
+        if results is None:
+            for attr in ('current_ac_results', 'ac_results', 'ac_curve_results',
+                        'individual_ac_results', 'ac_analysis_results'):
+                if hasattr(self, attr) and getattr(self, attr) is not None:
+                    results = getattr(self, attr)
+                    break
+
+        # Clear existing rows
+        try:
+            for item in tree.get_children():
+                tree.delete(item)
+        except Exception:
+            pass
+
+        if results is None:
+            return
+
+        # Normalize results to a DataFrame
+        df = None
+        if isinstance(results, pd.DataFrame):
+            df = results
+        elif isinstance(results, dict):
+            for key in ('results_df', 'data', 'summary', 'ac_results',
+                        'individual_results', 'per_channel'):
+                if key in results and isinstance(results[key], pd.DataFrame):
+                    df = results[key]
+                    break
+            if df is None:
+                # Look for the first DataFrame value
+                for v in results.values():
+                    if isinstance(v, pd.DataFrame):
+                        df = v
+                        break
+            if df is None and results:
+                # Build a one-row summary from scalar values
+                flat = {k: v for k, v in results.items()
+                        if isinstance(v, (int, float, str, bool))}
+                if flat:
+                    df = pd.DataFrame([flat])
+        elif isinstance(results, (list, tuple)):
+            if results and all(isinstance(r, dict) for r in results):
+                df = pd.DataFrame(results)
+            elif results and all(isinstance(r, pd.DataFrame) for r in results):
+                df = pd.concat(results, ignore_index=True)
+
+        if df is None or len(df) == 0:
+            return
+
+        # Determine the tree's columns so we only insert matching values
+        try:
+            tree_cols = list(tree['columns'])
+        except Exception:
+            tree_cols = list(df.columns)
+
+        # Map common column-name variations to the tree's expected ids
+        alias = {
+            'channel':    ['Channel', 'channel', 'Ch', 'ch'],
+            'ci':         ['Ci', 'ci', 'C_i', 'Ci_leaf', 'Ci_umol'],
+            'an':         ['An', 'an', 'A', 'Photo', 'Assimilation',
+                        'CO2_exchange_rate'],
+            'gs':         ['gs', 'Gs', 'gsw', 'Cond', 'stomatal_cond',
+                        'Stomatal_conductance'],
+            'vcmax':      ['Vcmax', 'vcmax', 'Vcmax25', 'V_cmax'],
+            'jmax':       ['Jmax', 'jmax', 'J_max'],
+            'rd':         ['Rd', 'rd', 'R_d', 'Dark_respiration'],
+            'rmse':       ['RMSE', 'rmse', 'RMSE_'],
+            'r2':         ['R2', 'r2', 'R²', 'r_squared'],
+            'n_points':   ['n_points', 'N_points', 'n', 'N', 'points'],
+        }
+
+        def pick_value(row, tree_col):
+            # Direct match first
+            if tree_col in row.index:
+                return row[tree_col]
+            # Case-insensitive match
+            for col in row.index:
+                if str(col).lower() == str(tree_col).lower():
+                    return row[col]
+            # Alias match
+            for canonical, names in alias.items():
+                if tree_col == canonical:
+                    for name in names:
+                        if name in row.index:
+                            return row[name]
+            return ''
+
+        def fmt(v):
+            if v is None:
+                return ''
+            if isinstance(v, float):
+                if pd.isna(v):
+                    return ''
+                return f"{v:.4g}"
+            return str(v)
+
+        for _, row in df.iterrows():
+            values = [fmt(pick_value(row, col)) for col in tree_cols]
+            try:
+                tree.insert('', 'end', values=values)
+            except Exception as e:
+                print(f"populate_ac_results_tree: insert failed: {e}")
+                continue
+
 
     def update_radiation_data_table(self):
         """Update the radiation data table display"""
