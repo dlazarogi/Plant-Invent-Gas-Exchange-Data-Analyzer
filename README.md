@@ -9,6 +9,7 @@ Python-based application to analyze Gas Exchange Jyrkki systems from PlantInvent
 The application supports **single-file analysis, multi-cuvette processing, batch analysis across replicates, interactive physiological visualization, advanced statistical analysis, ANCOVA, linear mixed models, repeated-measures analysis, light-dark experiments, customized radiation intervals, and publication-quality data export**.
 
 Documentation about the project (ongoing) can be read in ReadTheDocs:
+
 https://plant-invent-gas-exchange-data-analyzer-geda.readthedocs.io/en/latest/index.html
 
 # User Workflow
