@@ -10,9 +10,16 @@ Python-based application to analyze Gas Exchange Jyrkki systems from PlantInvent
 The application supports single-file analysis, multi-cuvette processing, batch analysis across replicates, interactive physiological visualization, advanced statistical analysis, ANCOVA, linear mixed models, repeated-measures analysis, light-dark experiments, customized radiation intervals, and publication-quality data export.
 
 
-.. toctree:: Getting Started
-   :maxdepth: 3
-   :caption: Contents:
+.. toctree::
+   :caption: Getting Started
+   :maxdepth: 2
    :titlesonly:
 
-   source/getting_started/getting_started
+   executing_program/executing_program
+   getting_started/getting_started
+
+.. toctree::
+   :caption: Individual File
+   :maxdepth: 2
+   :titlesonly:
+
