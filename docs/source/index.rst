@@ -22,4 +22,6 @@ The application supports single-file analysis, multi-cuvette processing, batch a
    :caption: Individual File
    :maxdepth: 2
    :titlesonly:
+   
+   individual_file/individual_file
 
