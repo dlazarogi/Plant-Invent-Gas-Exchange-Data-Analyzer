@@ -25,3 +25,4 @@ The GUI will open after the checks are completed, displaying during the process 
  .. figure:: splash_screen.png
     :align: center
     :width: 40%
+

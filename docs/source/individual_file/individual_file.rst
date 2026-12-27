@@ -8,15 +8,18 @@ In the input box you can browse and select the individual file you want to analy
 .. figure:: ../getting_started/individual_file.png
   :align: center
 
+
 Navigating to the source folder containing the file to process will allow you to select an individual file.
 
 .. figure:: ind_file_selector.png
   :align: center
 
+
 Afterwards you press the `Process File` button and wait until all the calculations and plots are generated
 
 .. figure:: ind_file_running.png
   :align: center
+
 
 Once the process is completed a pop up message emerges and you accept to continue. On the side panel new information is available.
 
@@ -29,12 +32,15 @@ In the **Time Range Information**, it will be displayed a summary of the process
 .. figure:: ind_file_side_1.png
   :align: center
 
+
 The **Visualization Settings** area will allow to choose among a list of different colorblind palettes. After selection, the process will re-draw all the plots and you will have to wait until the process is completed to execute any further actions.
 
 .. figure:: ind_file_side_2.png
   :align: center
 
+
 The **Absorbed Radiation Coefficients** will include two informative tables. The Maximum light intensity values at different heights are references according to the system. The Light Intensity Coefficients allows to have a reference PARi light intensity to modify the absorbed radiation of your experiment to the value or values (in case of using several light intensities and colors). You will lear more in the RED+BLUE light chapter.
 
 .. figure:: ind_file_side_3.png
   :align: center
+
