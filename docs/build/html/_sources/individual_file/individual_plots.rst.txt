@@ -14,18 +14,31 @@ Environment tab
 
 The graphical infromation in separate plots downloadable individually include the following outputs:
 
-   * Air Temperature
+   * Air Temperature. Values from the sensor
    * Saturation Humidity at Air Temperature
-   * Absorbed Radiation
+
+   .. math::
+      \text{saturating air humidity} = 6.04 \times
+      e^{\left(17.569 \text{ x air temp} / (241.9 \text{ + air temp})\right)}
+
+   * Absorbed Radiation. Values from the input file or after updating values.
    * Relative Air Humidity
+
+   .. math::
+      \text{relative air humidity} = (H2O\_M / \text{saturating air humidity}) * 100
+
    * Vapour Pressure Deficit (VPD). Calculated as:
 
    .. math::
-
-   \frac{\text{saturating air humidity} \times
-   \left(1 - \text{relative chamber air humidity}\right)}{10}
+      \text{saturating air humidity} * (1 - \text{relative chamber air humidity}) / 10
    
    * Radiation-Induced Leaf Temperature Increase
+
+   .. math::
+      \text{Radiation-Induced Leaf Temperature Increase} = \text{absorbed radiation} / 0.00137
+   
+   
+   0.00137 is an empirical heat-dissipation coefficient derived from the leaf energy balance equation.
 
 Base Fluxes tab
 ^^^^^^^^^^^^^^^

@@ -89,19 +89,29 @@
 <p>The graphical infromation in separate plots downloadable individually include the following outputs:</p>
 <blockquote>
 <div><ul class="simple">
-<li><p>Air Temperature</p></li>
+<li><p>Air Temperature. Values from the sensor</p></li>
 <li><p>Saturation Humidity at Air Temperature</p></li>
-<li><p>Absorbed Radiation</p></li>
+</ul>
+<div class="math notranslate nohighlight">
+\[\text{saturating air humidity} = 6.04 \times
+e^{\left(17.569 \text{ x air temp} / (241.9 \text{ + air temp})\right)}\]</div>
+<ul class="simple">
+<li><p>Absorbed Radiation. Values from the input file or after updating values.</p></li>
 <li><p>Relative Air Humidity</p></li>
+</ul>
+<div class="math notranslate nohighlight">
+\[\text{relative air humidity} = (H2O\_M / \text{saturating air humidity}) * 100\]</div>
+<ul class="simple">
 <li><p>Vapour Pressure Deficit (VPD). Calculated as:</p></li>
 </ul>
 <div class="math notranslate nohighlight">
-\[\]</div>
-<p>frac{text{saturating air humidity} times
-left(1 - text{relative chamber air humidity}right)}{10}</p>
+\[\text{saturating air humidity} * (1 - \text{relative chamber air humidity}) / 10\]</div>
 <ul class="simple">
 <li><p>Radiation-Induced Leaf Temperature Increase</p></li>
 </ul>
+<div class="math notranslate nohighlight">
+\[\text{Radiation-Induced Leaf Temperature Increase} = \text{absorbed radiation} / 0.00137\]</div>
+<p>0.00137 is an empirical heat-dissipation coefficient derived from the leaf energy balance equation.</p>
 </div></blockquote>
 </section>
 <section id="base-fluxes-tab">
