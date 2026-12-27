@@ -15,7 +15,7 @@ Navigating to the source folder containing the file to process will allow you to
   :align: center
 
 
-Afterwards you press the `Process File` button and wait until all the calculations and plots are generated
+Afterwards you press the ``Process File`` button and wait until all the calculations and plots are generated
 
 .. figure:: ind_file_running.png
   :align: center

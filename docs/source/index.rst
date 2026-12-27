@@ -23,4 +23,5 @@ The application supports single-file analysis, multi-cuvette processing, batch a
    :titlesonly:
 
    individual_file/individual_file
-
+   individual_file/individual_tables
+   individual_file/individual_plots
